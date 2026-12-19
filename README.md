@@ -1,0 +1,44 @@
+# T3 Code usage mod
+
+A frontend-only mod for [T3 Code](https://github.com/pingdotgg/t3code) that shows, under every finished assistant response:
+
+- **Respuesta / Response** – share of each model in that response (subagents and advisor included), tokens and cost.
+- **Hilo / Thread** – the same, accumulated over the whole thread, with percentages per model.
+- **Semana / Week** – an *estimate* of how much of each subscription's weekly quota the response and the thread used. Providers do not report quota per response, so it is the provider's used weekly percent split by the scope's share of that provider's priced spend over the last 7 days. Hover for the details.
+
+It reads the local transcripts / databases of Claude, Codex, OpenCode and Antigravity with the same parsers T3 uses for its Usage page. Nothing leaves your machine.
+
+## How it works
+
+T3 Code has no plugin system, but the desktop app can load its UI from a dev server (**View → Use Custom Frontend…**) while keeping its bundled server. This repo is a patch for the T3 Code web app plus a small Vite dev middleware (`/__t3-thread-usage/records`) that serves per-session usage records to the UI. It does **not** touch the server or the desktop app.
+
+## Install
+
+Requirements: a T3 Code checkout at the same version as your installed app, and **Node 26** (the desktop app signs custom frontends with ML-DSA, which Node 22 cannot do).
+
+```sh
+git clone https://github.com/pingdotgg/t3code.git
+cd t3code
+git checkout v0.1.18-nightly.20261219.6465   # the tag matching your installed nightly
+git clone https://github.com/dsbelda/t3code-usage-mod.git ../t3code-usage-mod
+../t3code-usage-mod/apply.sh .
+pnpm install
+vp run dev:web                                # keep running; serves http://127.0.0.1:5733
+```
+
+Then in T3 Code: **View → Use Custom Frontend…**, paste `http://127.0.0.1:5733`, **Trust and Use**.
+To go back: **View → Restore Bundled Frontend**.
+
+## Updating T3 Code
+
+The UI you load comes from your checkout, so after the app updates, check out the matching tag, run `apply.sh` again (fix the patch if the files moved), and restart the dev server.
+
+## Limits
+
+- Only works while the dev server is running.
+- The weekly figure is an approximation (day-granular 7 day window, priced spend only).
+- Providers whose cost is unpriced show token shares only and no weekly estimate.
+
+## Resumen (ES)
+
+Mod solo de frontend para T3 Code: debajo de cada respuesta muestra el reparto por modelo de la respuesta y del hilo, y una estimación del % de la cuota semanal de cada suscripción. Se carga con *View → Use Custom Frontend…* apuntando al Vite de tu copia del repo. No modifica el servidor ni la app instalada.

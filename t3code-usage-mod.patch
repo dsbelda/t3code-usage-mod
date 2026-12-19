@@ -1,0 +1,2160 @@
+diff --git a/apps/web/src/components/chat/ResponseUsageStrip.tsx b/apps/web/src/components/chat/ResponseUsageStrip.tsx
+new file mode 100644
+index 0000000000..8685132a94
+--- /dev/null
++++ b/apps/web/src/components/chat/ResponseUsageStrip.tsx
+@@ -0,0 +1,315 @@
++import { useAtomValue } from "@effect/atom-react";
++import { formatTokens, formatUsd } from "@t3tools/shared/usageFormat";
++import type { EnvironmentId, ServerProvider } from "@t3tools/contracts";
++import { useGT } from "gt-react";
++import { use } from "react";
++
++import {
++  DRIVER_USAGE_PROVIDER,
++  breakdownResponseUsage,
++  compactModelShares,
++  estimateWeeklyPercent,
++  formatPercent,
++  modelLabel,
++  planThreadUsage,
++  pricedCostByProvider,
++  providerLabel,
++  type ResponseUsageBreakdown,
++  type ThreadUsageSession,
++  type UsageScopeSummary,
++} from "~/lib/threadUsage";
++import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "~/state/server";
++import { useThreadProjection } from "~/state/entities";
++import { useThreadSessionsUsage } from "~/state/threadUsage";
++import { weekUsageModelsAtom } from "~/state/usage";
++import { TimelineRowCtx, type TimelineRow } from "./timelineRowContext";
++import { SharedTooltipTrigger } from "../ui/shared-tooltip";
++
++const EMPTY_SESSIONS: readonly ThreadUsageSession[] = [];
++
++type ProjectedReply = Extract<TimelineRow, { kind: "message" }>["projectedItem"];
++
++function hasUsage(summary: UsageScopeSummary | undefined): summary is UsageScopeSummary {
++  return summary !== undefined && (summary.totalTokens > 0 || summary.byModel.length > 0);
++}
++
++function scopeText(summary: UsageScopeSummary): string {
++  if (summary.byModel.length > 0) return compactModelShares(summary.byModel, 3);
++  if (summary.models.length > 0) {
++    return summary.models.map(modelLabel).join(" · ");
++  }
++  return `${formatTokens(summary.totalTokens)} tok`;
++}
++
++function scopeCostText(summary: UsageScopeSummary): string | null {
++  return summary.costUsd !== null && summary.costUsd > 0 ? formatUsd(summary.costUsd) : null;
++}
++
++function ScopeDetailRows({ summary }: { summary: UsageScopeSummary }) {
++  if (summary.byModel.length === 0) {
++    if (summary.models.length > 0) {
++      return <span>{summary.models.map(modelLabel).join(" · ")}</span>;
++    }
++    return null;
++  }
++  return (
++    <div className="flex flex-col gap-0.5">
++      {summary.byModel.map((row) => (
++        <div key={row.model} className="flex items-baseline justify-between gap-4 tabular-nums">
++          <span className="min-w-0 truncate text-foreground/90">{modelLabel(row.model)}</span>
++          <span className="shrink-0 text-right">
++            <span className="font-medium text-foreground">{formatPercent(row.percent)}</span>
++            <span className="ms-2 text-muted-foreground">
++              {formatTokens(row.totalTokens)} tok
++              {row.costUsd !== null && row.costUsd > 0 ? ` · ${formatUsd(row.costUsd)}` : ""}
++            </span>
++          </span>
++        </div>
++      ))}
++    </div>
++  );
++}
++
++interface WeeklyShare {
++  readonly driver: string;
++  readonly label: string;
++  readonly usedPercent: number;
++  readonly responsePercent: number | null;
++  readonly threadPercent: number | null;
++}
++
++function formatWeeklyPercent(percent: number): string {
++  if (percent < 0.1) return "<0.1%";
++  return percent < 10 ? `~${percent.toFixed(1)}%` : `~${Math.round(percent)}%`;
++}
++
++function weeklyUsedPercent(providers: readonly ServerProvider[], driver: string): number | null {
++  for (const provider of providers) {
++    if (String(provider.driver) !== driver) continue;
++    const window = provider.usageLimits?.windows.find(
++      (entry) =>
++        entry.kind === "weekly" && (entry.modelIds === undefined || entry.modelIds.length === 0),
++    );
++    if (window !== undefined) return window.usedPercent;
++  }
++  return null;
++}
++
++/** Estimated share of each subscription's weekly allowance used by this response and thread. */
++function weeklyShares(
++  breakdown: ResponseUsageBreakdown,
++  providers: readonly ServerProvider[],
++  weekCostByProvider: ReadonlyMap<string, number>,
++): readonly WeeklyShare[] {
++  const drivers = new Set<string>([
++    breakdown.responseDriver,
++    ...breakdown.threadWeekCostByDriver.keys(),
++  ]);
++  const shares: WeeklyShare[] = [];
++  for (const driver of drivers) {
++    const usedPercent = weeklyUsedPercent(providers, driver);
++    const kind = DRIVER_USAGE_PROVIDER[driver];
++    if (usedPercent === null || kind === undefined) continue;
++    const providerWeekCostUsd = weekCostByProvider.get(kind) ?? null;
++    const responsePercent =
++      driver === breakdown.responseDriver
++        ? estimateWeeklyPercent({
++            scopeCostUsd: breakdown.response.costUsd,
++            providerWeekCostUsd,
++            usedPercent,
++          })
++        : null;
++    const threadPercent = estimateWeeklyPercent({
++      scopeCostUsd: breakdown.threadWeekCostByDriver.get(driver) ?? null,
++      providerWeekCostUsd,
++      usedPercent,
++    });
++    if (responsePercent === null && threadPercent === null) continue;
++    shares.push({
++      driver,
++      label: providerLabel(kind),
++      usedPercent,
++      responsePercent,
++      threadPercent,
++    });
++  }
++  return shares;
++}
++
++function WeeklyDetail({ shares }: { shares: readonly WeeklyShare[] }) {
++  const gt = useGT();
++  return (
++    <div className="flex flex-col gap-1">
++      <span className="font-medium text-foreground">{gt`Cuota semanal (aprox.)`}</span>
++      {shares.map((share) => (
++        <div key={share.driver} className="flex items-baseline justify-between gap-4 tabular-nums">
++          <span className="text-foreground/80">
++            {share.label} · {gt`usado`} {Math.round(share.usedPercent)}%
++          </span>
++          <span className="text-muted-foreground">
++            {share.responsePercent !== null
++              ? `${gt`respuesta`} ${formatWeeklyPercent(share.responsePercent)}`
++              : null}
++            {share.responsePercent !== null && share.threadPercent !== null ? " · " : null}
++            {share.threadPercent !== null
++              ? `${gt`hilo`} ${formatWeeklyPercent(share.threadPercent)}`
++              : null}
++          </span>
++        </div>
++      ))}
++    </div>
++  );
++}
++
++function ShareTooltipContent({
++  response,
++  thread,
++  weekly,
++}: {
++  response: UsageScopeSummary | null;
++  thread: UsageScopeSummary | null;
++  weekly: readonly WeeklyShare[];
++}) {
++  const gt = useGT();
++  return (
++    <div className="flex max-h-96 w-80 flex-col gap-2 overflow-y-auto text-xs">
++      {response !== null ? (
++        <div className="flex flex-col gap-1">
++          <div className="flex items-baseline justify-between gap-4">
++            <span className="font-medium text-foreground">{gt`Respuesta`}</span>
++            <span className="text-muted-foreground tabular-nums">
++              {formatTokens(response.totalTokens)} tok
++              {response.byModel.some((row) => row.cachedInputTokens > 0)
++                ? ` · ${formatTokens(
++                    response.byModel.reduce((acc, row) => acc + row.cachedInputTokens, 0),
++                  )} ${gt`caché`}`
++                : ""}
++              {response.costUsd !== null && response.costUsd > 0
++                ? ` · ${formatUsd(response.costUsd)}`
++                : ""}
++            </span>
++          </div>
++          <ScopeDetailRows summary={response} />
++        </div>
++      ) : null}
++      {thread !== null ? (
++        <div className="flex flex-col gap-1 border-t border-border/60 pt-2">
++          <div className="flex items-baseline justify-between gap-4">
++            <span className="font-medium text-foreground">{gt`Hilo acumulado`}</span>
++            <span className="text-muted-foreground tabular-nums">
++              {formatTokens(thread.totalTokens)} tok
++              {thread.costUsd !== null && thread.costUsd > 0
++                ? ` · ${formatUsd(thread.costUsd)}`
++                : ""}
++            </span>
++          </div>
++          <ScopeDetailRows summary={thread} />
++        </div>
++      ) : null}
++      {weekly.length > 0 ? (
++        <div className="border-t border-border/60 pt-2">
++          <WeeklyDetail shares={weekly} />
++        </div>
++      ) : null}
++    </div>
++  );
++}
++
++function Segment({ label, summary }: { label: string; summary: UsageScopeSummary }) {
++  const cost = scopeCostText(summary);
++  const text = scopeText(summary);
++  return (
++    <span className="min-w-0">
++      <span className="text-muted-foreground/70">{label}: </span>
++      <span className="font-medium text-foreground/75">{text}</span>
++      {summary.totalTokens > 0 && summary.byModel.length > 0 ? (
++        <span className="text-muted-foreground/60"> · {formatTokens(summary.totalTokens)} tok</span>
++      ) : null}
++      {cost !== null ? <span className="text-muted-foreground/60"> · {cost}</span> : null}
++    </span>
++  );
++}
++
++function WeeklySegment({ shares }: { shares: readonly WeeklyShare[] }) {
++  const gt = useGT();
++  return (
++    <span className="min-w-0">
++      <span className="text-muted-foreground/70">{gt`Semana`}: </span>
++      {shares.map((share, index) => (
++        <span key={share.driver} className="font-medium text-foreground/75">
++          {index > 0 ? " · " : null}
++          {share.label}{" "}
++          {share.responsePercent !== null ? formatWeeklyPercent(share.responsePercent) : "–"}
++          {share.threadPercent !== null ? (
++            <span className="text-muted-foreground/60">
++              {" "}
++              ({gt`hilo`} {formatWeeklyPercent(share.threadPercent)})
++            </span>
++          ) : null}
++        </span>
++      ))}
++    </span>
++  );
++}
++
++/**
++ * Per-response and per-thread model spend, plus an estimate of the weekly subscription quota,
++ * shown under a finished assistant response. Reads records from the Vite dev helper and
++ * falls back to the server's turn totals when the helper is unreachable.
++ */
++export function ResponseUsageStrip({ projectedItem }: { projectedItem: ProjectedReply }) {
++  const gt = useGT();
++  const ctx = use(TimelineRowCtx);
++  const thread = useThreadProjection(ctx.threadRef);
++  const projection = thread?.projection ?? null;
++  const providerTurnId = projectedItem?.item.providerTurnId ?? null;
++  const plan = projection === null ? null : planThreadUsage(projection);
++  const refreshToken =
++    projection === null
++      ? ""
++      : projection.providerTurns
++          .map((turn) => `${turn.id}:${turn.status}:${String(turn.completedAt)}`)
++          .join("|");
++  const recordsBySession = useThreadSessionsUsage(plan?.sessions ?? EMPTY_SESSIONS, refreshToken);
++  const providers =
++    useAtomValue(
++      serverEnvironment.providersValueAtom(ctx.threadRef?.environmentId ?? ("" as EnvironmentId)),
++    ) ?? EMPTY_SERVER_PROVIDERS;
++  const weekModels = useAtomValue(weekUsageModelsAtom);
++  const breakdown =
++    plan === null || projection === null
++      ? null
++      : breakdownResponseUsage({
++          plan,
++          recordsBySession,
++          providerTurnId,
++          allTurns: projection.providerTurns,
++        });
++
++  const response = breakdown !== null && hasUsage(breakdown.response) ? breakdown.response : null;
++  const threadSummary = breakdown !== null && hasUsage(breakdown.thread) ? breakdown.thread : null;
++  if (response === null && threadSummary === null) return null;
++  const weekly =
++    breakdown === null ? [] : weeklyShares(breakdown, providers, pricedCostByProvider(weekModels));
++
++  return (
++    <SharedTooltipTrigger
++      render={
++        <div
++          role="group"
++          tabIndex={0}
++          aria-label={gt`Consumo por modelo de esta respuesta`}
++          className="mt-1 flex w-fit max-w-full flex-wrap items-center gap-x-2.5 gap-y-0.5 rounded-sm text-2xs leading-4 text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring tabular-nums"
++        />
++      }
++      label={<ShareTooltipContent response={response} thread={threadSummary} weekly={weekly} />}
++      side="top"
++      align="start"
++      className="max-w-[min(24rem,calc(100vw-2rem))]"
++    >
++      {response !== null ? <Segment label={gt`Respuesta`} summary={response} /> : null}
++      {threadSummary !== null ? <Segment label={gt`Hilo`} summary={threadSummary} /> : null}
++      {weekly.length > 0 ? <WeeklySegment shares={weekly} /> : null}
++    </SharedTooltipTrigger>
++  );
++}
+diff --git a/apps/web/src/components/chat/TimelineAssistantRows.tsx b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+index 83285b43c8..ed8be6b8d7 100644
+--- a/apps/web/src/components/chat/TimelineAssistantRows.tsx
++++ b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+@@ -25,6 +25,7 @@ import { HtmlRenderFrame } from "./HtmlRenderFrame";
+ import { McpAppFrame } from "./McpAppFrame";
+ import { readResponseSubagents, useAssistantMessageText } from "../../state/entities";
+ import { MessageCopyButton } from "./MessageCopyButton";
++import { ResponseUsageStrip } from "./ResponseUsageStrip";
+ import { AssistantCitationSource } from "./AssistantCitationSource";
+ import { resolveAssistantMessageCopyState } from "./MessagesTimeline.logic";
+ import { cn } from "~/lib/utils";
+@@ -275,40 +276,48 @@ function AssistantMessageMeta({
+   const m = useMessages();
+ 
+   return (
+-    <div
+-      className={cn(
+-        "flex items-center gap-2 text-xs tabular-nums transition-opacity duration-200",
+-        alwaysVisible
+-          ? "opacity-100"
+-          : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100",
+-        className,
+-      )}
+-    >
+-      {projectedItem && projectedItem.item.status !== "completed" ? (
+-        <AssistantStatusBadge status={projectedItem.item.status} />
+-      ) : null}
+-      <AssistantCopyButton
+-        message={message}
+-        showCopyButton={showCopyButton}
+-        streaming={copyStreaming}
+-      />
+-      {projectedItem?.item.type === "assistant_message" ? (
+-        <AssistantForkButton projectedItem={projectedItem} />
+-      ) : null}
+-      {!message.streaming && projectedItem ? (
+-        <AssistantReplyButton message={message} itemId={projectedItem.sourceItemId} />
+-      ) : null}
+-      {!copyStreaming && message.text?.trim() && (
+-        <ReadAloudButton id={`${ctx.routeThreadKey}:${message.id}`} text={message.text} />
+-      )}
+-      {!message.streaming && (
+-        <SharedTooltipTrigger
+-          render={<p className="text-muted-foreground text-xs tabular-nums" />}
+-          label={formatChatTimestampTooltip(message.updatedAt, ctx.timestampFormat, m)}
+-        >
+-          {formatDayAwareTimestamp(message.updatedAt, ctx.timestampFormat, undefined, undefined, m)}
+-        </SharedTooltipTrigger>
+-      )}
++    <div className={cn("flex flex-col", className)}>
++      <div
++        className={cn(
++          "flex items-center gap-2 text-xs tabular-nums transition-opacity duration-200",
++          alwaysVisible
++            ? "opacity-100"
++            : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100",
++        )}
++      >
++        {projectedItem && projectedItem.item.status !== "completed" ? (
++          <AssistantStatusBadge status={projectedItem.item.status} />
++        ) : null}
++        <AssistantCopyButton
++          message={message}
++          showCopyButton={showCopyButton}
++          streaming={copyStreaming}
++        />
++        {projectedItem?.item.type === "assistant_message" ? (
++          <AssistantForkButton projectedItem={projectedItem} />
++        ) : null}
++        {!message.streaming && projectedItem ? (
++          <AssistantReplyButton message={message} itemId={projectedItem.sourceItemId} />
++        ) : null}
++        {!copyStreaming && message.text?.trim() && (
++          <ReadAloudButton id={`${ctx.routeThreadKey}:${message.id}`} text={message.text} />
++        )}
++        {!message.streaming && (
++          <SharedTooltipTrigger
++            render={<p className="text-muted-foreground text-xs tabular-nums" />}
++            label={formatChatTimestampTooltip(message.updatedAt, ctx.timestampFormat, m)}
++          >
++            {formatDayAwareTimestamp(
++              message.updatedAt,
++              ctx.timestampFormat,
++              undefined,
++              undefined,
++              m,
++            )}
++          </SharedTooltipTrigger>
++        )}
++      </div>
++      {!message.streaming ? <ResponseUsageStrip projectedItem={projectedItem} /> : null}
+     </div>
+   );
+ }
+diff --git a/apps/web/src/lib/threadUsage.test.ts b/apps/web/src/lib/threadUsage.test.ts
+new file mode 100644
+index 0000000000..cbda5ac9cc
+--- /dev/null
++++ b/apps/web/src/lib/threadUsage.test.ts
+@@ -0,0 +1,327 @@
++import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
++import * as DateTime from "effect/DateTime";
++import type { ModelTotals } from "@t3tools/shared/usageMerge";
++import { describe, expect, it } from "vite-plus/test";
++
++import {
++  breakdownResponseUsage,
++  compactModelShares,
++  estimateWeeklyPercent,
++  formatPercent,
++  planThreadUsage,
++  pricedCostByProvider,
++  sessionKey,
++  summarizeRecords,
++  summarizeServerTurns,
++  type ThreadUsageRecord,
++} from "./threadUsage";
++
++const record = (
++  timestampMs: number,
++  model: string,
++  tokens: { input?: number; cached?: number; output?: number; costUsd?: number | null },
++): ThreadUsageRecord => ({
++  timestampMs,
++  model,
++  uncachedInputTokens: tokens.input ?? 0,
++  cachedInputTokens: tokens.cached ?? 0,
++  cacheCreationTokens: 0,
++  outputTokens: tokens.output ?? 0,
++  reasoningTokens: 0,
++  costUsd: tokens.costUsd === undefined ? null : tokens.costUsd,
++});
++
++const at = (ms: number) => DateTime.makeUnsafe(new Date(ms).toISOString());
++
++function projectionFixture(): OrchestrationV2ThreadProjection {
++  const turn = (
++    id: string,
++    providerThreadId: string,
++    ordinal: number,
++    startedAtMs: number,
++    usage?: {
++      inputTokens: number;
++      outputTokens: number;
++      models?: string[];
++      otherUsage?: { inputTokens: number; outputTokens: number };
++    },
++  ) => ({
++    id,
++    providerThreadId,
++    nodeId: `node-${id}`,
++    runAttemptId: null,
++    nativeTurnRef: null,
++    ordinal,
++    status: "completed",
++    startedAt: at(startedAtMs),
++    completedAt: at(startedAtMs + 1_000),
++    ...(usage === undefined
++      ? {}
++      : {
++          turnTokenUsage: {
++            usageStatus: "complete",
++            usageScope: "main_agent",
++            hasSubagents: usage.otherUsage !== undefined,
++            inputTokens: usage.inputTokens,
++            outputTokens: usage.outputTokens,
++            ...(usage.models === undefined ? {} : { models: usage.models }),
++            ...(usage.otherUsage === undefined ? {} : { otherUsage: usage.otherUsage }),
++          },
++        }),
++  });
++  return {
++    providerThreads: [
++      {
++        id: "pt-1",
++        driver: "claudeAgent",
++        nativeThreadRef: { driver: "claudeAgent", nativeId: "session-1", strength: "strong" },
++      },
++      {
++        id: "pt-2",
++        driver: "codex",
++        nativeThreadRef: { driver: "codex", nativeId: "session-2", strength: "strong" },
++      },
++    ],
++    providerTurns: [
++      turn("t1", "pt-1", 1, 1_000, {
++        inputTokens: 100,
++        outputTokens: 20,
++        models: ["claude-opus-5-5"],
++        otherUsage: { inputTokens: 50, outputTokens: 10 },
++      }),
++      turn("t2", "pt-1", 2, 5_000, {
++        inputTokens: 40,
++        outputTokens: 5,
++        models: ["claude-opus-5-5"],
++      }),
++      turn("t3", "pt-2", 1, 2_000, { inputTokens: 10, outputTokens: 2, models: ["gpt-6.2-sol"] }),
++    ],
++  } as unknown as OrchestrationV2ThreadProjection;
++}
++
++describe("summarizeRecords", () => {
++  it("sums turns per model and weighs by cost", () => {
++    const summary = summarizeRecords([
++      record(1, "opus", { input: 10, output: 5, costUsd: 3 }),
++      record(2, "opus", { input: 10, output: 5, costUsd: 3 }),
++      record(2, "haiku", { input: 1_000, output: 500, costUsd: 2 }),
++    ]);
++    expect(summary.byModel.map(({ model, percent }) => [model, percent])).toEqual([
++      ["opus", 75],
++      ["haiku", 25],
++    ]);
++    expect(summary.byModel[0]).toMatchObject({
++      inputTokens: 20,
++      outputTokens: 10,
++      costUsd: 6,
++      totalTokens: 30,
++    });
++    expect(summary.totalTokens).toBe(1_530);
++    expect(summary.costUsd).toBe(8);
++    expect(summary.costKnown).toBe(true);
++  });
++
++  it("falls back to tokens when a model has no cost", () => {
++    const summary = summarizeRecords([
++      record(1, "a", { input: 30, costUsd: 1 }),
++      record(1, "b", { input: 10, costUsd: null }),
++    ]);
++    expect(summary.byModel.map(({ percent }) => percent)).toEqual([75, 25]);
++    expect(summary.costKnown).toBe(false);
++    expect(summary.costUsd).toBeNull();
++  });
++
++  it("is empty without records", () => {
++    expect(summarizeRecords([]).byModel).toEqual([]);
++  });
++});
++
++describe("summarizeServerTurns", () => {
++  it("adds subagent totals and keeps a single model at 100%", () => {
++    const summary = summarizeServerTurns([
++      {
++        turnTokenUsage: {
++          usageStatus: "complete",
++          usageScope: "main_agent",
++          hasSubagents: true,
++          inputTokens: 100,
++          outputTokens: 20,
++          models: ["claude-opus-5-5"],
++          otherUsage: { inputTokens: 50, outputTokens: 10 },
++        },
++      },
++    ]);
++    expect(summary.totalTokens).toBe(180);
++    expect(summary.byModel.map(({ model, percent }) => [model, percent])).toEqual([
++      ["claude-opus-5-5", 100],
++    ]);
++  });
++
++  it("does not invent shares for several models", () => {
++    const summary = summarizeServerTurns([
++      {
++        turnTokenUsage: {
++          usageStatus: "complete",
++          usageScope: "main_agent",
++          hasSubagents: true,
++          inputTokens: 100,
++          outputTokens: 20,
++          models: ["opus", "haiku"],
++        },
++      },
++    ]);
++    expect(summary.totalTokens).toBe(120);
++    expect(summary.byModel).toEqual([]);
++    expect(summary.models).toEqual(["opus", "haiku"]);
++  });
++});
++
++describe("planThreadUsage and breakdownResponseUsage", () => {
++  it("assigns records to the response window up to the next turn", () => {
++    const plan = planThreadUsage(projectionFixture());
++    expect(plan.sessions).toEqual([
++      { driver: "claudeAgent", sessionId: "session-1" },
++      { driver: "codex", sessionId: "session-2" },
++    ]);
++    expect(plan.windows.get("t1")).toMatchObject({ fromMs: 1_000, toMs: 5_000 });
++    expect(plan.windows.get("t2")).toMatchObject({ fromMs: 5_000, toMs: Infinity });
++    expect(plan.windows.get("t3")).toMatchObject({ fromMs: 2_000, toMs: Infinity });
++
++    const records = new Map([
++      [
++        sessionKey("claudeAgent", "session-1"),
++        [
++          record(1_500, "claude-opus-5-5", { input: 100, output: 10, costUsd: 3 }),
++          record(1_800, "claude-haiku-5-5", { input: 1_000, output: 500, costUsd: 1 }),
++          record(4_999, "claude-haiku-5-5", { input: 10, output: 1, costUsd: 0.01 }),
++          record(5_500, "claude-opus-5-5", { input: 40, output: 5, costUsd: 2 }),
++        ],
++      ],
++      [
++        sessionKey("codex", "session-2"),
++        [record(2_500, "gpt-6.2-sol", { input: 10, output: 2, costUsd: 1 })],
++      ],
++    ]);
++    const breakdown = breakdownResponseUsage({
++      plan,
++      recordsBySession: records,
++      providerTurnId: "t2",
++      allTurns: projectionFixture().providerTurns,
++    });
++    expect(breakdown).not.toBeNull();
++    expect(breakdown!.response.byModel.map(({ model, percent }) => [model, percent])).toEqual([
++      ["claude-opus-5-5", 100],
++    ]);
++    expect(breakdown!.response.totalTokens).toBe(45);
++    expect(breakdown!.thread.totalTokens).toBe(45 + 1_621 + 12);
++    expect(
++      breakdown!.thread.byModel.map(({ model, percent }) => [model, Math.round(percent)]),
++    ).toEqual([
++      ["claude-opus-5-5", 71],
++      ["claude-haiku-5-5", 14],
++      ["gpt-6.2-sol", 14],
++    ]);
++
++    const first = breakdownResponseUsage({
++      plan,
++      recordsBySession: records,
++      providerTurnId: "t1",
++      allTurns: projectionFixture().providerTurns,
++    });
++    expect(first!.response.totalTokens).toBe(1_621);
++    expect(first!.response.byModel.map(({ model }) => model)).toEqual([
++      "claude-opus-5-5",
++      "claude-haiku-5-5",
++    ]);
++    expect(first!.response.byModel[0]!.percent).toBeCloseTo(74.81, 1);
++    expect(first!.response.byModel[1]!.percent).toBeCloseTo(25.19, 1);
++  });
++
++  it("uses the server turn totals while the helper has no data", () => {
++    const plan = planThreadUsage(projectionFixture());
++    const breakdown = breakdownResponseUsage({
++      plan,
++      recordsBySession: new Map(),
++      providerTurnId: "t1",
++      allTurns: projectionFixture().providerTurns,
++    });
++    expect(breakdown!.response.totalTokens).toBe(180);
++    expect(breakdown!.thread.totalTokens).toBe(180 + 45 + 12);
++  });
++
++  it("returns null without a provider turn", () => {
++    const plan = planThreadUsage(projectionFixture());
++    expect(
++      breakdownResponseUsage({
++        plan,
++        recordsBySession: new Map(),
++        providerTurnId: null,
++        allTurns: projectionFixture().providerTurns,
++      }),
++    ).toBeNull();
++  });
++});
++
++describe("weekly estimate", () => {
++  const model = (name: string, provider: ModelTotals["provider"], costUsd: number) =>
++    ({
++      model: name,
++      provider,
++      costUsd,
++      totalTokens: 10,
++      records: 1,
++      unpricedRecords: costUsd > 0 ? 0 : 1,
++    }) as unknown as ModelTotals;
++
++  it("splits the used weekly percent by the scope's share of the week's spend", () => {
++    expect(
++      estimateWeeklyPercent({ scopeCostUsd: 2, providerWeekCostUsd: 10, usedPercent: 40 }),
++    ).toBeCloseTo(8);
++  });
++
++  it("never exceeds the used percent when the week's spend lags behind", () => {
++    expect(
++      estimateWeeklyPercent({ scopeCostUsd: 5, providerWeekCostUsd: 1, usedPercent: 30 }),
++    ).toBeCloseTo(30);
++  });
++
++  it("is null without a priced scope or any used quota", () => {
++    expect(
++      estimateWeeklyPercent({ scopeCostUsd: null, providerWeekCostUsd: 3, usedPercent: 30 }),
++    ).toBeNull();
++    expect(
++      estimateWeeklyPercent({ scopeCostUsd: 1, providerWeekCostUsd: 3, usedPercent: 0 }),
++    ).toBeNull();
++  });
++
++  it("sums only priced spend per provider", () => {
++    const totals = pricedCostByProvider([
++      model("a", "claude", 3),
++      model("b", "claude", 1),
++      model("c", "opencode", 0),
++    ]);
++    expect(totals.get("claude")).toBe(4);
++    expect(totals.has("opencode")).toBe(false);
++  });
++});
++
++describe("formatting", () => {
++  it("rounds percentages without showing 0% for small nonzero shares", () => {
++    expect(formatPercent(0)).toBe("0%");
++    expect(formatPercent(0.2)).toBe("<1%");
++    expect(formatPercent(49.6)).toBe("50%");
++    expect(formatPercent(99.6)).toBe(">99%");
++    expect(formatPercent(100)).toBe("100%");
++  });
++
++  it("compacts model shares with a remainder count", () => {
++    expect(
++      compactModelShares([
++        { model: "claude-opus-5-5", percent: 60 },
++        { model: "claude-haiku-5-5", percent: 30 },
++        { model: "claude-sonnet-5-5", percent: 5 },
++        { model: "claude-fable-5-2", percent: 5 },
++      ]),
++    ).toBe("Claude Opus 5.5 60% · Claude Haiku 5.5 30% · Claude Sonnet 5.5 5% · +1");
++  });
++});
+diff --git a/apps/web/src/lib/threadUsage.ts b/apps/web/src/lib/threadUsage.ts
+new file mode 100644
+index 0000000000..3ee8d9b740
+--- /dev/null
++++ b/apps/web/src/lib/threadUsage.ts
+@@ -0,0 +1,425 @@
++import type {
++  OrchestrationV2ProviderTurn,
++  OrchestrationV2ThreadProjection,
++  TurnTokenUsage,
++  UsageProviderKind,
++} from "@t3tools/contracts";
++import * as DateTime from "effect/DateTime";
++import { isModelCostUnknown, type ModelTotals } from "@t3tools/shared/usageMerge";
++import { formatModelSlugName } from "@t3tools/shared/model";
++
++export interface ThreadUsageRecord {
++  readonly timestampMs: number;
++  readonly model: string;
++  readonly uncachedInputTokens: number;
++  readonly cachedInputTokens: number;
++  readonly cacheCreationTokens: number;
++  readonly outputTokens: number;
++  readonly reasoningTokens: number;
++  readonly costUsd: number | null;
++}
++
++export interface UsageModelShare {
++  readonly model: string;
++  readonly percent: number;
++  readonly totalTokens: number;
++  readonly inputTokens: number;
++  readonly cachedInputTokens: number;
++  readonly outputTokens: number;
++  readonly costUsd: number | null;
++}
++
++export interface UsageScopeSummary {
++  readonly byModel: readonly UsageModelShare[];
++  /** Models the provider reported even when their individual spend is unknown. */
++  readonly models: readonly string[];
++  readonly totalTokens: number;
++  readonly costUsd: number | null;
++  readonly costKnown: boolean;
++}
++
++export const EMPTY_USAGE_SCOPE: UsageScopeSummary = Object.freeze({
++  byModel: [],
++  models: [],
++  totalTokens: 0,
++  costUsd: null,
++  costKnown: false,
++});
++
++function buildScopeSummary(
++  entries: ReadonlyArray<{ readonly model: string; readonly record: ThreadUsageRecord }>,
++  fallbackModels: readonly string[] = [],
++): UsageScopeSummary {
++  if (entries.length === 0) {
++    if (fallbackModels.length === 0) return EMPTY_USAGE_SCOPE;
++    return {
++      byModel:
++        fallbackModels.length === 1
++          ? [
++              {
++                model: fallbackModels[0]!,
++                percent: 100,
++                totalTokens: 0,
++                inputTokens: 0,
++                cachedInputTokens: 0,
++                outputTokens: 0,
++                costUsd: null,
++              },
++            ]
++          : [],
++      models: fallbackModels,
++      totalTokens: 0,
++      costUsd: null,
++      costKnown: false,
++    };
++  }
++  const totals = new Map<
++    string,
++    {
++      inputTokens: number;
++      cachedInputTokens: number;
++      outputTokens: number;
++      costUsd: number | null;
++    }
++  >();
++  for (const { model, record } of entries) {
++    const prior = totals.get(model) ?? {
++      inputTokens: 0,
++      cachedInputTokens: 0,
++      outputTokens: 0,
++      costUsd: 0 as number | null,
++    };
++    totals.set(model, {
++      inputTokens:
++        prior.inputTokens +
++        record.uncachedInputTokens +
++        record.cachedInputTokens +
++        record.cacheCreationTokens,
++      cachedInputTokens: prior.cachedInputTokens + record.cachedInputTokens,
++      outputTokens: prior.outputTokens + record.outputTokens,
++      costUsd:
++        prior.costUsd === null || record.costUsd === null ? null : prior.costUsd + record.costUsd,
++    });
++  }
++  const rows: UsageModelShare[] = [...totals.entries()].map(([model, total]) => ({
++    model,
++    percent: 0,
++    totalTokens: total.inputTokens + total.outputTokens,
++    inputTokens: total.inputTokens,
++    cachedInputTokens: total.cachedInputTokens,
++    outputTokens: total.outputTokens,
++    costUsd: total.costUsd,
++  }));
++  const costKnown = rows.every((row) => row.costUsd !== null && row.costUsd > 0);
++  const weight = (row: UsageModelShare) => (costKnown ? (row.costUsd ?? 0) : row.totalTokens);
++  const sum = rows.reduce((acc, row) => acc + weight(row), 0);
++  const byModel =
++    sum <= 0
++      ? rows.toSorted((a, b) => b.totalTokens - a.totalTokens)
++      : rows
++          .map((row) => ({ ...row, percent: (weight(row) / sum) * 100 }))
++          .toSorted((a, b) => b.percent - a.percent || b.totalTokens - a.totalTokens);
++  const totalCostKnown = rows.every((row) => row.costUsd !== null);
++  const costUsd = totalCostKnown ? rows.reduce((acc, row) => acc + (row.costUsd ?? 0), 0) : null;
++  return {
++    byModel,
++    models: byModel.map((row) => row.model),
++    totalTokens: rows.reduce((acc, row) => acc + row.totalTokens, 0),
++    costUsd,
++    costKnown,
++  };
++}
++
++/** Per-model share of a set of records, weighed by list-price cost when every model is priced. */
++export function summarizeRecords(records: readonly ThreadUsageRecord[]): UsageScopeSummary {
++  if (records.length === 0) return EMPTY_USAGE_SCOPE;
++  return buildScopeSummary(records.map((record) => ({ model: record.model, record })));
++}
++
++/** Fallback from the server's per-turn totals when the local helper has no records. */
++export function summarizeServerTurns(
++  turns: ReadonlyArray<{
++    readonly turnTokenUsage?: TurnTokenUsage | undefined;
++  }>,
++): UsageScopeSummary {
++  let totalTokens = 0;
++  const models = new Set<string>();
++  let any = false;
++  for (const turn of turns) {
++    const usage = turn.turnTokenUsage;
++    if (usage === undefined) continue;
++    any = true;
++    const mainInput = usage.inputTokens ?? 0;
++    const mainOutput = usage.outputTokens ?? 0;
++    const otherInput = usage.otherUsage?.inputTokens ?? 0;
++    const otherOutput = usage.otherUsage?.outputTokens ?? 0;
++    totalTokens += mainInput + mainOutput + otherInput + otherOutput;
++    for (const model of usage.models ?? []) models.add(model);
++  }
++  if (!any) return EMPTY_USAGE_SCOPE;
++  const modelList = [...models];
++  return {
++    byModel:
++      modelList.length === 1
++        ? [
++            {
++              model: modelList[0]!,
++              percent: 100,
++              totalTokens,
++              inputTokens: totalTokens,
++              cachedInputTokens: 0,
++              outputTokens: 0,
++              costUsd: null,
++            },
++          ]
++        : [],
++    models: modelList,
++    totalTokens,
++    costUsd: null,
++    costKnown: false,
++  };
++}
++
++export function sessionKey(driver: string, sessionId: string): string {
++  return `${driver}\u0000${sessionId}`;
++}
++
++export interface ThreadUsageSession {
++  readonly driver: string;
++  readonly sessionId: string;
++}
++
++export interface TurnUsageWindow {
++  readonly providerTurnId: string;
++  readonly driver: string;
++  readonly sessionId: string;
++  readonly fromMs: number;
++  readonly toMs: number;
++  readonly turn: OrchestrationV2ProviderTurn;
++}
++
++export interface ThreadUsagePlan {
++  readonly sessions: readonly ThreadUsageSession[];
++  readonly windows: ReadonlyMap<string, TurnUsageWindow>;
++}
++
++function epochMs(value: OrchestrationV2ProviderTurn["startedAt"]): number | null {
++  if (value === null) return null;
++  const millis = DateTime.toEpochMillis(value);
++  return Number.isFinite(millis) ? millis : null;
++}
++
++/**
++ * Each provider turn owns the time window until the next turn of the same provider session,
++ * so subagent and advisor records that finish in between still belong to that response.
++ */
++export function planThreadUsage(projection: OrchestrationV2ThreadProjection): ThreadUsagePlan {
++  const threads = new Map<string, OrchestrationV2ThreadProjection["providerThreads"][number]>(
++    projection.providerThreads.map((thread) => [thread.id, thread] as const),
++  );
++  const byThread = new Map<string, OrchestrationV2ProviderTurn[]>();
++  for (const turn of projection.providerTurns) {
++    const list = byThread.get(turn.providerThreadId);
++    if (list === undefined) byThread.set(turn.providerThreadId, [turn]);
++    else list.push(turn);
++  }
++  const windows = new Map<string, TurnUsageWindow>();
++  const sessions = new Map<string, ThreadUsageSession>();
++  for (const [providerThreadId, turns] of byThread) {
++    const thread = threads.get(providerThreadId);
++    if (thread === undefined) continue;
++    const driver = thread.driver;
++    const sorted = turns.toSorted((a, b) => a.ordinal - b.ordinal);
++    for (let index = 0; index < sorted.length; index += 1) {
++      const turn = sorted[index]!;
++      const fromMs = epochMs(turn.startedAt);
++      if (fromMs === null) continue;
++      const nativeId = turn.nativeThreadRef?.nativeId ?? thread.nativeThreadRef?.nativeId ?? null;
++      if (nativeId === null || nativeId.length === 0) continue;
++      let toMs = Number.POSITIVE_INFINITY;
++      for (let next = index + 1; next < sorted.length; next += 1) {
++        const nextStart = epochMs(sorted[next]!.startedAt);
++        if (nextStart !== null) {
++          toMs = nextStart;
++          break;
++        }
++      }
++      const session: ThreadUsageSession = { driver, sessionId: nativeId };
++      sessions.set(sessionKey(driver, nativeId), session);
++      windows.set(turn.id, {
++        providerTurnId: turn.id,
++        driver,
++        sessionId: nativeId,
++        fromMs,
++        toMs,
++        turn,
++      });
++    }
++  }
++  return { sessions: [...sessions.values()], windows };
++}
++
++export interface ResponseUsageBreakdown {
++  readonly response: UsageScopeSummary;
++  readonly thread: UsageScopeSummary;
++  readonly responseCostKnown: boolean;
++  /** Driver whose session produced the response; its subagents run on the same subscription. */
++  readonly responseDriver: string;
++  /** Priced thread spend per driver over the last week; null when any record there is unpriced. */
++  readonly threadWeekCostByDriver: ReadonlyMap<string, number | null>;
++}
++
++function filterWindow(
++  records: readonly ThreadUsageRecord[],
++  fromMs: number,
++  toMs: number,
++): ThreadUsageRecord[] {
++  return records.filter((record) => record.timestampMs >= fromMs && record.timestampMs < toMs);
++}
++
++export function breakdownResponseUsage(input: {
++  readonly plan: ThreadUsagePlan;
++  readonly recordsBySession: ReadonlyMap<string, readonly ThreadUsageRecord[] | null>;
++  readonly providerTurnId: string | null;
++  readonly allTurns: readonly OrchestrationV2ProviderTurn[];
++  readonly nowMs?: number;
++}): ResponseUsageBreakdown | null {
++  const { plan, recordsBySession, providerTurnId, allTurns } = input;
++  const weekStartMs = (input.nowMs ?? Date.now()) - WEEK_MS;
++  const window = providerTurnId === null ? undefined : plan.windows.get(providerTurnId);
++  const targetTurn = window?.turn;
++  if (window === undefined || targetTurn === undefined) return null;
++  const helperReady = plan.sessions.every(
++    (session) => recordsBySession.get(sessionKey(session.driver, session.sessionId)) != null,
++  );
++
++  let response: UsageScopeSummary;
++  const responseRecords = recordsBySession.get(sessionKey(window.driver, window.sessionId));
++  if (responseRecords != null) {
++    const scoped = summarizeRecords(filterWindow(responseRecords, window.fromMs, window.toMs));
++    response =
++      scoped.totalTokens > 0 || scoped.byModel.length > 0
++        ? scoped
++        : summarizeServerTurns([targetTurn]);
++  } else {
++    response = summarizeServerTurns([targetTurn]);
++  }
++
++  let thread: UsageScopeSummary;
++  if (helperReady) {
++    const all: ThreadUsageRecord[] = [];
++    for (const session of plan.sessions) {
++      const records = recordsBySession.get(sessionKey(session.driver, session.sessionId));
++      if (records != null) all.push(...records);
++    }
++    thread = summarizeRecords(all);
++  } else {
++    thread = summarizeServerTurns(allTurns);
++  }
++  const threadWeekCostByDriver = new Map<string, number | null>();
++  for (const session of plan.sessions) {
++    const records = recordsBySession.get(sessionKey(session.driver, session.sessionId));
++    if (records == null) continue;
++    const week = records.filter((record) => record.timestampMs >= weekStartMs);
++    if (week.length === 0) continue;
++    const prior = threadWeekCostByDriver.get(session.driver);
++    const cost = recordsCostUsd(week);
++    threadWeekCostByDriver.set(
++      session.driver,
++      prior === null || cost === null ? null : (prior ?? 0) + cost,
++    );
++  }
++  return {
++    response,
++    thread,
++    responseCostKnown: response.costKnown,
++    responseDriver: window.driver,
++    threadWeekCostByDriver,
++  };
++}
++
++/** Provider driver (as stored on threads) to the provider kind the Usage page groups by. */
++export const DRIVER_USAGE_PROVIDER: Readonly<Record<string, UsageProviderKind>> = {
++  claudeAgent: "claude",
++  codex: "codex",
++  opencode: "opencode",
++  antigravity: "antigravity",
++};
++
++export const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
++
++/**
++ * Providers do not report per-response quota, so a scope's share of the weekly allowance is
++ * estimated: the provider's used weekly percent, split by this scope's share of the provider's
++ * priced spend over the same week.
++ */
++export function estimateWeeklyPercent(input: {
++  readonly scopeCostUsd: number | null;
++  readonly providerWeekCostUsd: number | null;
++  readonly usedPercent: number;
++}): number | null {
++  const { scopeCostUsd, providerWeekCostUsd, usedPercent } = input;
++  if (scopeCostUsd === null || !(scopeCostUsd > 0) || !(usedPercent > 0)) return null;
++  const total = Math.max(providerWeekCostUsd ?? 0, scopeCostUsd);
++  return (usedPercent * scopeCostUsd) / total;
++}
++
++/** Priced spend per provider kind over the usage window, ignoring models without a known price. */
++export function pricedCostByProvider(
++  models: readonly ModelTotals[],
++): ReadonlyMap<UsageProviderKind, number> {
++  const totals = new Map<UsageProviderKind, number>();
++  for (const model of models) {
++    if (isModelCostUnknown(model) || !(model.costUsd > 0)) continue;
++    totals.set(model.provider, (totals.get(model.provider) ?? 0) + model.costUsd);
++  }
++  return totals;
++}
++
++/** Cost of the records, or null when any record is unpriced. */
++export function recordsCostUsd(records: readonly ThreadUsageRecord[]): number | null {
++  if (records.length === 0) return null;
++  let total = 0;
++  for (const record of records) {
++    if (record.costUsd === null) return null;
++    total += record.costUsd;
++  }
++  return total;
++}
++
++export function modelLabel(model: string): string {
++  return formatModelSlugName(model);
++}
++
++const PROVIDER_LABELS: Readonly<Record<string, string>> = {
++  claude: "Claude",
++  codex: "Codex",
++  opencode: "OpenCode",
++  antigravity: "Antigravity",
++  grok: "Grok",
++  cursor: "Cursor",
++  pi: "Pi",
++  muse: "Muse",
++};
++
++export function providerLabel(provider: string): string {
++  return PROVIDER_LABELS[provider] ?? provider;
++}
++
++export function formatPercent(percent: number): string {
++  if (!Number.isFinite(percent) || percent <= 0) return "0%";
++  if (percent < 1) return "<1%";
++  if (percent > 99 && percent < 100) return ">99%";
++  return `${Math.round(percent)}%`;
++}
++
++export function compactModelShares(
++  shares: readonly { readonly model: string; readonly percent: number }[],
++  limit = 3,
++): string {
++  const shown = shares.slice(0, limit);
++  const rest = shares.length - shown.length;
++  const parts = shown.map((share) => `${modelLabel(share.model)} ${formatPercent(share.percent)}`);
++  if (rest > 0) parts.push(`+${rest}`);
++  return parts.join(" · ");
++}
+diff --git a/apps/web/src/state/threadUsage.ts b/apps/web/src/state/threadUsage.ts
+new file mode 100644
+index 0000000000..6f1a4da377
+--- /dev/null
++++ b/apps/web/src/state/threadUsage.ts
+@@ -0,0 +1,161 @@
++import { useEffect, useSyncExternalStore } from "react";
++
++import { sessionKey, type ThreadUsageRecord, type ThreadUsageSession } from "~/lib/threadUsage";
++
++const CACHE_TTL_MS = 1_500;
++const RETRY_DELAY_MS = 3_000;
++const MAX_RETRIES = 5;
++
++interface CacheEntry {
++  readonly fetchedAt: number;
++  /** Thread state the records were read for; a newer state needs a fresh read. */
++  readonly token: string;
++  readonly records: readonly ThreadUsageRecord[] | null;
++}
++
++const cache = new Map<string, CacheEntry>();
++const inflight = new Map<string, Promise<readonly ThreadUsageRecord[] | null>>();
++let version = 0;
++const listeners = new Set<() => void>();
++
++function emit(): void {
++  version += 1;
++  for (const listener of listeners) listener();
++}
++
++function subscribe(listener: () => void): () => void {
++  listeners.add(listener);
++  return () => {
++    listeners.delete(listener);
++  };
++}
++
++function getVersion(): number {
++  return version;
++}
++
++function numberValue(value: unknown): number {
++  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
++}
++
++function parseRecord(value: unknown): ThreadUsageRecord | null {
++  if (typeof value !== "object" || value === null) return null;
++  const raw = value as Record<string, unknown>;
++  if (typeof raw.model !== "string" || typeof raw.timestampMs !== "number") return null;
++  const cost = raw.costUsd;
++  return {
++    timestampMs: raw.timestampMs,
++    model: raw.model,
++    uncachedInputTokens: numberValue(raw.uncachedInputTokens),
++    cachedInputTokens: numberValue(raw.cachedInputTokens),
++    cacheCreationTokens: numberValue(raw.cacheCreationTokens),
++    outputTokens: numberValue(raw.outputTokens),
++    reasoningTokens: numberValue(raw.reasoningTokens),
++    costUsd: typeof cost === "number" && Number.isFinite(cost) ? cost : null,
++  };
++}
++
++async function fetchSessionUsage(
++  session: ThreadUsageSession,
++): Promise<readonly ThreadUsageRecord[] | null> {
++  if (typeof fetch !== "function") return null;
++  const query = new URLSearchParams({ driver: session.driver, sessionId: session.sessionId });
++  try {
++    const response = await fetch(`/__t3-thread-usage/records?${query.toString()}`, {
++      headers: { Accept: "application/json" },
++    });
++    if (!response.ok) return null;
++    const contentType = response.headers.get("content-type") ?? "";
++    if (!contentType.includes("application/json")) return null;
++    const payload = (await response.json()) as { records?: unknown };
++    if (!Array.isArray(payload.records)) return null;
++    return payload.records
++      .map(parseRecord)
++      .filter((record): record is ThreadUsageRecord => record !== null);
++  } catch {
++    return null;
++  }
++}
++
++/** Loads one session, sharing in-flight requests. A failed load is never cached. */
++function loadSessionUsage(
++  session: ThreadUsageSession,
++  token: string,
++): Promise<readonly ThreadUsageRecord[] | null> {
++  const key = sessionKey(session.driver, session.sessionId);
++  const cached = cache.get(key);
++  if (
++    cached?.records != null &&
++    cached.token === token &&
++    Date.now() - cached.fetchedAt < CACHE_TTL_MS
++  ) {
++    return Promise.resolve(cached.records);
++  }
++  const pending = inflight.get(key);
++  if (pending !== undefined) return pending;
++  const request = fetchSessionUsage(session)
++    .then((records) => {
++      if (records !== null) {
++        cache.set(key, { fetchedAt: Date.now(), token, records });
++        emit();
++      }
++      return records;
++    })
++    .finally(() => {
++      inflight.delete(key);
++    });
++  inflight.set(key, request);
++  return request;
++}
++
++export type ThreadSessionUsageMap = ReadonlyMap<string, readonly ThreadUsageRecord[] | null>;
++
++function parseSessions(sessionsJson: string): readonly ThreadUsageSession[] {
++  try {
++    const parsed: unknown = JSON.parse(sessionsJson);
++    return Array.isArray(parsed) ? (parsed as ThreadUsageSession[]) : [];
++  } catch {
++    return [];
++  }
++}
++
++/**
++ * Per-model usage for every native provider session in the thread, read from the dev helper.
++ * A session missing from the map is still loading; a null value means the helper is unavailable.
++ */
++export function useThreadSessionsUsage(
++  sessions: readonly ThreadUsageSession[],
++  refreshToken: string,
++): ThreadSessionUsageMap {
++  const sessionsJson = JSON.stringify(sessions);
++  useSyncExternalStore(subscribe, getVersion, getVersion);
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keeps the external request cache in step with the mounted thread's sessions and refetches after each turn.
++  useEffect(() => {
++    let cancelled = false;
++    const timers = new Set<ReturnType<typeof setTimeout>>();
++    const load = (session: ThreadUsageSession, attempt: number) => {
++      void loadSessionUsage(session, refreshToken).then((records) => {
++        if (cancelled || records !== null || attempt >= MAX_RETRIES) return;
++        const timer = setTimeout(() => {
++          timers.delete(timer);
++          load(session, attempt + 1);
++        }, RETRY_DELAY_MS);
++        timers.add(timer);
++      });
++    };
++    for (const session of parseSessions(sessionsJson)) load(session, 0);
++    return () => {
++      cancelled = true;
++      for (const timer of timers) clearTimeout(timer);
++    };
++  }, [sessionsJson, refreshToken]);
++
++  const records = new Map<string, readonly ThreadUsageRecord[] | null>();
++  for (const session of parseSessions(sessionsJson)) {
++    const key = sessionKey(session.driver, session.sessionId);
++    const entry = cache.get(key);
++    if (entry !== undefined) records.set(key, entry.records);
++  }
++  return records;
++}
+diff --git a/apps/web/src/state/usage.ts b/apps/web/src/state/usage.ts
+index 577867118f..f0d4d6372b 100644
+--- a/apps/web/src/state/usage.ts
++++ b/apps/web/src/state/usage.ts
+@@ -16,6 +16,7 @@ import { msg, mSource, useLocale, useMessages } from "gt-react";
+ import { useState } from "react";
+ 
+ import type { MergedUsage } from "@t3tools/shared/usageMerge";
++import { makeWindow } from "@t3tools/shared/usageFormat";
+ import {
+   selectEnvironmentUsage,
+   type EnvironmentUsageStatus,
+@@ -218,3 +219,18 @@ export function useUsage(
+     refresh,
+   };
+ }
++
++const WEEK_USAGE_WINDOW = makeWindow(7, undefined, "day");
++const WEEK_USAGE_WINDOW_KEY = JSON.stringify({
++  sinceDay: WEEK_USAGE_WINDOW.sinceDay,
++  untilDay: WEEK_USAGE_WINDOW.untilDay,
++  timeZone: WEEK_USAGE_WINDOW.timeZone,
++  resolution: WEEK_USAGE_WINDOW.resolution,
++  sinceTime: WEEK_USAGE_WINDOW.sinceTime,
++  untilTime: WEEK_USAGE_WINDOW.untilTime,
++});
++
++export const weekUsageModelsAtom = Atom.make((get) => {
++  const statuses = get(usageByWindowAtom(WEEK_USAGE_WINDOW_KEY));
++  return selectEnvironmentUsage(statuses, null, NO_HIDDEN_PROVIDERS).merged.models;
++}).pipe(Atom.withLabel("web-usage:week-models"));
+diff --git a/apps/web/vite.config.ts b/apps/web/vite.config.ts
+index 04c47e1b22..8dcecac6ef 100644
+--- a/apps/web/vite.config.ts
++++ b/apps/web/vite.config.ts
+@@ -18,6 +18,7 @@ import { loadRepoEnv } from "../../scripts/lib/public-config";
+ import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version";
+ import { thirdPartyLicensesPlugin } from "../../scripts/lib/third-party-licenses";
+ import { desktopFrontendPlugin } from "./vite/desktopFrontend";
++import { threadUsageHelperPlugin } from "./vite/threadUsageHelper";
+ import { tailwindPlugins } from "./vite/tailwind";
+ import { warmBundledDevPlugin } from "./vite/warmBundledDev";
+ import { formatAppDisplayName, resolveWebAppStageLabel } from "./src/branding.logic";
+@@ -424,6 +425,7 @@ export default defineConfig(({ command, mode }) => {
+       bootstrapTitlePlugin(),
+       devCompressionPlugin(),
+       desktopFrontendPlugin(),
++      threadUsageHelperPlugin(),
+       chunkCycleGuardPlugin(),
+       dropUnreferencedAssetsPlugin(),
+       wholeCjkFontsOnlyPlugin(),
+diff --git a/apps/web/vite/threadUsageHelper.ts b/apps/web/vite/threadUsageHelper.ts
+new file mode 100644
+index 0000000000..4898894735
+--- /dev/null
++++ b/apps/web/vite/threadUsageHelper.ts
+@@ -0,0 +1,756 @@
++// Dev-only helper that reports what each provider model spent inside one native session.
++// It reuses T3's own transcript/database readers so the numbers match the Usage page.
++// oxlint-disable effecttsgo/node-builtin-import -- Vite dev middleware reads local provider files outside the Effect runtime.
++import * as NodeFS from "node:fs";
++import * as NodeOS from "node:os";
++import * as NodePath from "node:path";
++import * as NodeURL from "node:url";
++import type { Plugin } from "vite-plus";
++
++const REPO_ROOT = NodePath.resolve(import.meta.dirname, "../../..");
++const ROUTE = "/__t3-thread-usage/records";
++const HOME = NodeOS.homedir();
++
++// Native import keeps repo TypeScript modules outside the Vite config bundle.
++const nativeImport = new Function("specifier", "return import(specifier)") as (
++  specifier: string,
++) => Promise<Record<string, unknown>>;
++const moduleUrl = (relative: string) =>
++  NodeURL.pathToFileURL(NodePath.join(REPO_ROOT, relative)).href;
++
++type UsageTotals = {
++  uncachedInputTokens: number;
++  cachedInputTokens: number;
++  cacheCreationTokens: number;
++  outputTokens: number;
++  reasoningTokens: number;
++};
++
++type RawUsageRecord = {
++  readonly timestampMs: number;
++  readonly model: string;
++  readonly sessionId: string;
++  readonly totals: UsageTotals;
++  readonly reportedCostUsd: number | null;
++  readonly speed?: "standard" | "fast" | "ultrafast";
++  readonly dedupeKey: string | null;
++  readonly rateModel?: string;
++  readonly cacheCreation1hTokens?: number;
++  readonly modelCalls?: number;
++};
++
++export interface ThreadUsageRecord {
++  readonly timestampMs: number;
++  readonly model: string;
++  readonly uncachedInputTokens: number;
++  readonly cachedInputTokens: number;
++  readonly cacheCreationTokens: number;
++  readonly outputTokens: number;
++  readonly reasoningTokens: number;
++  readonly costUsd: number | null;
++}
++
++interface SessionAnswer {
++  readonly driver: string;
++  readonly sessionId: string;
++  readonly records: readonly ThreadUsageRecord[];
++  readonly error?: string;
++}
++
++function stateDirectories(): readonly string[] {
++  const configured = process.env.T3CODE_HOME?.trim();
++  const candidates = [
++    NodePath.join(HOME, ".t3", "userdata"),
++    ...(configured ? [NodePath.join(configured, "userdata"), configured] : []),
++  ];
++  const seen = new Set<string>();
++  return candidates.filter((dir) => {
++    if (seen.has(dir)) return false;
++    seen.add(dir);
++    return NodeFS.existsSync(dir);
++  });
++}
++
++type PriceFn = (
++  table: unknown,
++  record: RawUsageRecord,
++  overrides?: unknown,
++) => { readonly costUsd: number; readonly costSource: string };
++
++interface Pricing {
++  readonly price: PriceFn;
++  readonly table: unknown;
++  readonly overrides: unknown;
++  readonly aliases: Readonly<Record<string, string>>;
++  readonly key: string;
++}
++
++let pricingCache: Pricing | null = null;
++
++function fileStamp(path: string): string {
++  try {
++    const info = NodeFS.statSync(path);
++    return `${info.mtimeMs}:${info.size}`;
++  } catch {
++    return "missing";
++  }
++}
++
++async function loadPricing(): Promise<Pricing | null> {
++  const stateDir = stateDirectories()[0];
++  if (stateDir === undefined) return null;
++  const ratesPath = NodePath.join(stateDir, "usage-model-rates.json");
++  const settingsPath = NodePath.join(stateDir, "settings.json");
++  const key = `${fileStamp(ratesPath)}|${fileStamp(settingsPath)}`;
++  if (pricingCache !== null && pricingCache.key === key) return pricingCache;
++  let document: unknown;
++  try {
++    const raw = JSON.parse(NodeFS.readFileSync(ratesPath, "utf8")) as { document?: unknown };
++    document = raw.document ?? raw;
++  } catch {
++    return pricingCache;
++  }
++  let overrides: Record<string, unknown> = {};
++  let aliases: Record<string, string> = {};
++  try {
++    const settings = JSON.parse(NodeFS.readFileSync(settingsPath, "utf8")) as {
++      usagePriceOverrides?: Record<string, unknown>;
++      usageModelAliases?: Record<string, string>;
++    };
++    overrides = settings.usagePriceOverrides ?? {};
++    aliases = settings.usageModelAliases ?? {};
++  } catch {}
++  try {
++    const pricingModule = await nativeImport(moduleUrl("apps/server/src/usage/usagePricing.ts"));
++    const parseRateTable = pricingModule.parseRateTable as (doc: unknown) => unknown;
++    const createOverrideRateTable = pricingModule.createOverrideRateTable as (
++      value: Record<string, unknown>,
++    ) => unknown;
++    const priceUsage = pricingModule.priceUsage as PriceFn;
++    pricingCache = {
++      key,
++      price: priceUsage,
++      table: parseRateTable(document),
++      overrides: createOverrideRateTable(overrides),
++      aliases,
++    };
++    return pricingCache;
++  } catch (error) {
++    console.warn("[thread-usage] pricing unavailable:", error);
++    return pricingCache;
++  }
++}
++
++function priceRecord(pricing: Pricing | null, record: RawUsageRecord): number | null {
++  if (pricing === null) {
++    return record.reportedCostUsd !== null && Number.isFinite(record.reportedCostUsd)
++      ? record.reportedCostUsd
++      : null;
++  }
++  const alias = pricing.aliases[record.model];
++  const priced = pricing.price(
++    pricing.table,
++    alias === undefined ? record : { ...record, model: alias },
++    pricing.overrides,
++  );
++  if (priced.costSource === "unpriced") return null;
++  return Number.isFinite(priced.costUsd) ? priced.costUsd : null;
++}
++
++function toPublicRecord(pricing: Pricing | null, record: RawUsageRecord): ThreadUsageRecord {
++  return {
++    timestampMs: record.timestampMs,
++    model: record.model,
++    uncachedInputTokens: record.totals.uncachedInputTokens,
++    cachedInputTokens: record.totals.cachedInputTokens,
++    cacheCreationTokens: record.totals.cacheCreationTokens,
++    outputTokens: record.totals.outputTokens,
++    reasoningTokens: record.totals.reasoningTokens,
++    costUsd: priceRecord(pricing, record),
++  };
++}
++
++interface LineFileState {
++  offset: number;
++  tail: Buffer;
++  records: RawUsageRecord[];
++}
++
++function newLineFileState(): LineFileState {
++  return { offset: 0, tail: Buffer.alloc(0), records: [] };
++}
++
++function readAppendedLines(
++  filePath: string,
++  state: LineFileState,
++  onLine: (line: string) => readonly RawUsageRecord[],
++): boolean {
++  let size: number;
++  try {
++    size = NodeFS.statSync(filePath).size;
++  } catch {
++    return false;
++  }
++  if (size === state.offset) return false;
++  if (size < state.offset) {
++    state.offset = 0;
++    state.tail = Buffer.alloc(0);
++    state.records = [];
++  }
++  const length = size - state.offset;
++  if (length <= 0) return false;
++  const buffer = Buffer.allocUnsafe(length);
++  const fd = NodeFS.openSync(filePath, "r");
++  try {
++    let read = 0;
++    while (read < length) {
++      const bytes = NodeFS.readSync(fd, buffer, read, length - read, state.offset + read);
++      if (bytes <= 0) break;
++      read += bytes;
++    }
++    if (read < length) buffer.fill(0, read);
++  } finally {
++    NodeFS.closeSync(fd);
++  }
++  state.offset = size;
++  const combined = state.tail.length === 0 ? buffer : Buffer.concat([state.tail, buffer]);
++  const lastNewline = combined.lastIndexOf(0x0a);
++  if (lastNewline === -1) {
++    state.tail = combined;
++    return false;
++  }
++  state.tail = combined.subarray(lastNewline + 1);
++  const lines = combined.subarray(0, lastNewline).toString("utf8").split("\n");
++  let changed = false;
++  for (const rawLine of lines) {
++    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
++    if (line.length === 0) continue;
++    const records = onLine(line);
++    if (records.length > 0) {
++      state.records.push(...records);
++      changed = true;
++    }
++  }
++  return changed;
++}
++
++/** Claude repeats one API message per content block and may update subagent usage; keep the max per channel. */
++function mergeSameKey(left: RawUsageRecord, right: RawUsageRecord): RawUsageRecord {
++  const max = (a: number, b: number) => Math.max(a, b);
++  const reportedCost = [left.reportedCostUsd, right.reportedCostUsd].filter(
++    (value): value is number => value !== null,
++  );
++  return {
++    ...left,
++    timestampMs: Math.max(left.timestampMs, right.timestampMs),
++    totals: {
++      uncachedInputTokens: max(left.totals.uncachedInputTokens, right.totals.uncachedInputTokens),
++      cachedInputTokens: max(left.totals.cachedInputTokens, right.totals.cachedInputTokens),
++      cacheCreationTokens: max(left.totals.cacheCreationTokens, right.totals.cacheCreationTokens),
++      outputTokens: max(left.totals.outputTokens, right.totals.outputTokens),
++      reasoningTokens: max(left.totals.reasoningTokens, right.totals.reasoningTokens),
++    },
++    reportedCostUsd: reportedCost.length === 0 ? null : Math.max(...reportedCost),
++    ...(left.cacheCreation1hTokens !== undefined || right.cacheCreation1hTokens !== undefined
++      ? {
++          cacheCreation1hTokens: max(
++            left.cacheCreation1hTokens ?? 0,
++            right.cacheCreation1hTokens ?? 0,
++          ),
++        }
++      : {}),
++  };
++}
++
++function dedupeRecords(records: readonly RawUsageRecord[]): RawUsageRecord[] {
++  const keyed = new Map<string, RawUsageRecord>();
++  const lone: RawUsageRecord[] = [];
++  for (const record of records) {
++    if (record.dedupeKey === null) {
++      lone.push(record);
++      continue;
++    }
++    const prior = keyed.get(record.dedupeKey);
++    keyed.set(record.dedupeKey, prior === undefined ? record : mergeSameKey(prior, record));
++  }
++  return [...keyed.values(), ...lone];
++}
++
++interface ClaudeApi {
++  readonly parseClaudeLine: (line: string) => readonly RawUsageRecord[];
++}
++
++let claudeApiPromise: Promise<ClaudeApi> | null = null;
++const claudeFiles = new Map<string, LineFileState>();
++
++function claudeApi(): Promise<ClaudeApi> {
++  claudeApiPromise ??= nativeImport(
++    moduleUrl("apps/server/src/provider/Drivers/claudeUsage.ts"),
++  ).then((module) => ({
++    parseClaudeLine: module.parseClaudeLine as (line: string) => readonly RawUsageRecord[],
++  }));
++  return claudeApiPromise;
++}
++
++function collectJsonlFiles(directory: string, into: string[], depth = 0): void {
++  if (depth > 4) return;
++  let entries: NodeFS.Dirent[];
++  try {
++    entries = NodeFS.readdirSync(directory, { withFileTypes: true });
++  } catch {
++    return;
++  }
++  for (const entry of entries) {
++    const full = NodePath.join(directory, entry.name);
++    if (entry.isDirectory()) collectJsonlFiles(full, into, depth + 1);
++    else if (entry.isFile() && entry.name.endsWith(".jsonl")) into.push(full);
++  }
++}
++
++function findClaudeSessionFiles(sessionId: string): string[] {
++  const configDir = process.env.CLAUDE_CONFIG_DIR?.trim() || NodePath.join(HOME, ".claude");
++  const projectsDir = NodePath.join(configDir, "projects");
++  const files: string[] = [];
++  let projects: NodeFS.Dirent[];
++  try {
++    projects = NodeFS.readdirSync(projectsDir, { withFileTypes: true });
++  } catch {
++    return files;
++  }
++  for (const project of projects) {
++    if (!project.isDirectory()) continue;
++    const projectDir = NodePath.join(projectsDir, project.name);
++    const main = NodePath.join(projectDir, `${sessionId}.jsonl`);
++    if (NodeFS.existsSync(main)) files.push(main);
++    const ownDir = NodePath.join(projectDir, sessionId);
++    if (NodeFS.existsSync(ownDir)) collectJsonlFiles(ownDir, files);
++  }
++  return files;
++}
++
++async function readClaudeSession(sessionId: string): Promise<RawUsageRecord[]> {
++  const api = await claudeApi();
++  const files = findClaudeSessionFiles(sessionId);
++  const all: RawUsageRecord[] = [];
++  for (const file of files) {
++    let state = claudeFiles.get(file);
++    if (state === undefined) {
++      state = newLineFileState();
++      claudeFiles.set(file, state);
++    }
++    readAppendedLines(file, state, (line) => api.parseClaudeLine(line));
++    all.push(...state.records);
++  }
++  return dedupeRecords(all);
++}
++
++interface CodexApi {
++  readonly initialCodexScanState: () => unknown;
++  readonly parseCodexLine: (line: string, state: unknown) => readonly RawUsageRecord[];
++}
++
++let codexApiPromise: Promise<CodexApi> | null = null;
++const codexFiles = new Map<string, { readonly line: LineFileState; readonly parser: unknown }>();
++const CODEX_SESSION_FILE =
++  /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
++let codexIndex: { at: number; bySession: Map<string, string[]> } | null = null;
++
++function codexApi(): Promise<CodexApi> {
++  codexApiPromise ??= nativeImport(
++    moduleUrl("apps/server/src/provider/Drivers/codexUsage.ts"),
++  ).then((module) => ({
++    initialCodexScanState: module.initialCodexScanState as () => unknown,
++    parseCodexLine: module.parseCodexLine as (
++      line: string,
++      state: unknown,
++    ) => readonly RawUsageRecord[],
++  }));
++  return codexApiPromise;
++}
++
++function indexDirJsonl(directory: string, bySession: Map<string, string[]>): void {
++  let entries: NodeFS.Dirent[];
++  try {
++    entries = NodeFS.readdirSync(directory, { withFileTypes: true });
++  } catch {
++    return;
++  }
++  for (const entry of entries) {
++    const full = NodePath.join(directory, entry.name);
++    if (entry.isDirectory()) {
++      indexDirJsonl(full, bySession);
++      continue;
++    }
++    if (!entry.isFile()) continue;
++    const match = CODEX_SESSION_FILE.exec(entry.name);
++    if (match === null) continue;
++    const sessionId = match[1]!;
++    const list = bySession.get(sessionId);
++    if (list === undefined) bySession.set(sessionId, [full]);
++    else list.push(full);
++  }
++}
++
++function findCodexSessionFiles(sessionId: string): string[] {
++  const now = Date.now();
++  if (codexIndex === null || now - codexIndex.at > 5_000) {
++    const bySession = new Map<string, string[]>();
++    const home = process.env.CODEX_HOME?.trim() || NodePath.join(HOME, ".codex");
++    indexDirJsonl(NodePath.join(home, "sessions"), bySession);
++    indexDirJsonl(NodePath.join(home, "archived_sessions"), bySession);
++    codexIndex = { at: now, bySession };
++  }
++  return codexIndex.bySession.get(sessionId) ?? [];
++}
++
++async function readCodexSession(sessionId: string): Promise<RawUsageRecord[]> {
++  const api = await codexApi();
++  const files = findCodexSessionFiles(sessionId);
++  const all: RawUsageRecord[] = [];
++  for (const file of files) {
++    let state = codexFiles.get(file);
++    if (state === undefined) {
++      state = { line: newLineFileState(), parser: api.initialCodexScanState() };
++      codexFiles.set(file, state);
++    }
++    readAppendedLines(file, state.line, (line) => api.parseCodexLine(line, state.parser));
++    all.push(...state.line.records);
++  }
++  return dedupeRecords(all);
++}
++
++interface OpenCodeApi {
++  readonly DatabaseSync: new (
++    path: string,
++    options?: Record<string, unknown>,
++  ) => {
++    exec(sql: string): void;
++    prepare(sql: string): { all(...params: unknown[]): Record<string, unknown>[] };
++    close(): void;
++  };
++}
++
++let opencodeApiPromise: Promise<OpenCodeApi> | null = null;
++
++function opencodeApi(): Promise<OpenCodeApi> {
++  opencodeApiPromise ??= nativeImport("node:sqlite").then((module) => ({
++    DatabaseSync: module.DatabaseSync as OpenCodeApi["DatabaseSync"],
++  }));
++  return opencodeApiPromise;
++}
++
++function asObject(value: unknown): Record<string, unknown> {
++  return typeof value === "object" && value !== null && !Array.isArray(value)
++    ? (value as Record<string, unknown>)
++    : {};
++}
++
++function positiveInteger(value: unknown): number {
++  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0;
++}
++
++function stringValue(value: unknown): string {
++  return typeof value === "string" ? value : "";
++}
++
++function parseOpenCodeData(
++  source: string,
++  fallback: { id: string; sessionId: string; timestampMs: number },
++): RawUsageRecord | null {
++  let parsed: unknown;
++  try {
++    parsed = JSON.parse(source);
++  } catch {
++    return null;
++  }
++  const message = asObject(parsed);
++  if (message.role !== undefined && message.role !== "assistant") return null;
++  const usage = asObject(message.tokens);
++  const cache = asObject(usage.cache);
++  const modelReference = asObject(message.model);
++  const model =
++    stringValue(modelReference.id) ||
++    stringValue(modelReference.modelID) ||
++    stringValue(message.modelID);
++  const providerId = stringValue(modelReference.providerID) || stringValue(message.providerID);
++  const created = asObject(message.time).created;
++  const timestampMs =
++    typeof created === "number" && Number.isFinite(created) ? created : fallback.timestampMs;
++  if (model.length === 0) return null;
++  const reasoningTokens = positiveInteger(usage.reasoning);
++  const totals: UsageTotals = {
++    uncachedInputTokens: positiveInteger(usage.input),
++    cachedInputTokens: positiveInteger(cache.read),
++    cacheCreationTokens: positiveInteger(cache.write),
++    outputTokens: positiveInteger(usage.output) + reasoningTokens,
++    reasoningTokens,
++  };
++  const total =
++    totals.uncachedInputTokens +
++    totals.cachedInputTokens +
++    totals.cacheCreationTokens +
++    totals.outputTokens;
++  if (total === 0) return null;
++  const id = fallback.id || stringValue(message.id);
++  const rateModel =
++    providerId === "opencode-go" && !model.includes("/") ? `opencode_go/${model}` : undefined;
++  const cost = message.cost;
++  return {
++    timestampMs,
++    model,
++    sessionId: fallback.sessionId || stringValue(message.sessionID),
++    totals,
++    ...(rateModel === undefined ? {} : { rateModel }),
++    reportedCostUsd: typeof cost === "number" && Number.isFinite(cost) && cost > 0 ? cost : null,
++    speed: "standard",
++    dedupeKey: id ? `opencode:${id}` : null,
++  };
++}
++
++function opencodeDatabasePaths(): string[] {
++  const dataHome = process.env.XDG_DATA_HOME?.trim() || NodePath.join(HOME, ".local", "share");
++  const root = NodePath.join(dataHome, "opencode");
++  try {
++    return NodeFS.readdirSync(root)
++      .filter((name) => /^opencode(?:-[a-zA-Z0-9_-]+)?\.db$/.test(name))
++      .sort((a, b) => (a === "opencode.db" ? -1 : b === "opencode.db" ? 1 : a.localeCompare(b)))
++      .map((name) => NodePath.join(root, name));
++  } catch {
++    return [];
++  }
++}
++
++async function readOpenCodeSession(sessionId: string): Promise<RawUsageRecord[]> {
++  const { DatabaseSync } = await opencodeApi();
++  const byKey = new Map<string, RawUsageRecord>();
++  const add = (record: RawUsageRecord | null) => {
++    if (record === null) return;
++    if (record.sessionId !== sessionId) return;
++    const key =
++      record.dedupeKey ?? `${record.timestampMs}:${record.model}:${record.totals.outputTokens}`;
++    const prior = byKey.get(key);
++    if (prior === undefined) byKey.set(key, record);
++  };
++  for (const dbPath of opencodeDatabasePaths()) {
++    let db: InstanceType<OpenCodeApi["DatabaseSync"]> | null = null;
++    try {
++      db = new DatabaseSync(dbPath, { readOnly: true });
++      db.exec("PRAGMA busy_timeout = 300");
++      const tables = new Set(
++        db
++          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
++          .all()
++          .map((row) => stringValue(row.name)),
++      );
++      if (tables.has("session_message")) {
++        const rows = db
++          .prepare(
++            `SELECT id, session_id, time_created, data FROM session_message
++             WHERE session_id = ? AND type IN ('assistant', 'compaction')`,
++          )
++          .all(sessionId);
++        for (const row of rows) {
++          const data = typeof row.data === "string" ? row.data : JSON.stringify(row.data ?? {});
++          add(
++            parseOpenCodeData(data, {
++              id: stringValue(row.id),
++              sessionId: stringValue(row.session_id),
++              timestampMs: typeof row.time_created === "number" ? row.time_created : 0,
++            }),
++          );
++        }
++      }
++      if (tables.has("message")) {
++        const rows = db
++          .prepare("SELECT id, session_id, time_created, data FROM message WHERE session_id = ?")
++          .all(sessionId);
++        for (const row of rows) {
++          const data = typeof row.data === "string" ? row.data : JSON.stringify(row.data ?? {});
++          add(
++            parseOpenCodeData(data, {
++              id: stringValue(row.id),
++              sessionId: stringValue(row.session_id),
++              timestampMs: typeof row.time_created === "number" ? row.time_created : 0,
++            }),
++          );
++        }
++      }
++    } catch (error) {
++      if (process.env.T3CODE_THREAD_USAGE_DEBUG === "1") {
++        console.warn("[thread-usage] opencode read failed:", dbPath, error);
++      }
++    } finally {
++      try {
++        db?.close();
++      } catch {}
++    }
++  }
++  return [...byKey.values()];
++}
++
++interface AntigravityRuntime {
++  readonly Effect: {
++    readonly runPromise: (effect: unknown) => Promise<{
++      readonly files: readonly {
++        readonly records: readonly RawUsageRecord[];
++      }[];
++      readonly errors: readonly string[];
++    }>;
++    readonly provide: (layer: unknown) => (effect: unknown) => unknown;
++  };
++  readonly layer: unknown;
++  readonly read: (dirs: readonly string[], sinceMs: number, cache: unknown) => unknown;
++  readonly makeCache: () => unknown;
++}
++
++let antigravityRuntimePromise: Promise<AntigravityRuntime> | null = null;
++let antigravityCache: unknown;
++
++function antigravityRuntime(): Promise<AntigravityRuntime> {
++  antigravityRuntimePromise ??= Promise.all([
++    nativeImport("effect/Effect"),
++    nativeImport("@effect/platform-node/NodeServices"),
++    nativeImport(moduleUrl("apps/server/src/provider/Drivers/antigravityUsageReader.ts")),
++  ]).then(([Effect, NodeServices, reader]) => ({
++    Effect: Effect as unknown as AntigravityRuntime["Effect"],
++    layer: (NodeServices as { layer?: unknown }).layer,
++    read: reader.readAntigravityUsage as AntigravityRuntime["read"],
++    makeCache: reader.makeAntigravityUsageCache as AntigravityRuntime["makeCache"],
++  }));
++  return antigravityRuntimePromise;
++}
++
++function antigravityConversationDirs(): string[] {
++  const candidates: string[] = [];
++  const defaults = [
++    NodePath.join(HOME, ".gemini", "antigravity"),
++    NodePath.join(HOME, ".gemini", "antigravity-cli"),
++    NodePath.join(HOME, ".gemini", "antigravity-ide"),
++    NodePath.join(HOME, ".gemini", "antigravity-backup"),
++    NodePath.join(HOME, ".config", "antigravity"),
++  ];
++  for (const base of defaults) candidates.push(base);
++  for (const stateDir of stateDirectories()) {
++    const profilesDir = NodePath.join(stateDir, "providers", "antigravity");
++    try {
++      for (const entry of NodeFS.readdirSync(profilesDir, { withFileTypes: true })) {
++        if (entry.isDirectory()) {
++          candidates.push(NodePath.join(profilesDir, entry.name, "antigravity-acp"));
++        }
++      }
++    } catch {}
++  }
++  const dirs = new Set<string>();
++  for (const base of candidates) {
++    const nested = NodePath.join(base, "conversations");
++    const resolved = NodeFS.existsSync(nested) ? nested : base;
++    if (!NodeFS.existsSync(resolved)) continue;
++    try {
++      dirs.add(NodeFS.realpathSync(resolved));
++    } catch {
++      dirs.add(resolved);
++    }
++  }
++  return [...dirs].sort();
++}
++
++async function readAntigravitySession(sessionId: string): Promise<RawUsageRecord[]> {
++  const runtime = await antigravityRuntime();
++  const dirs = antigravityConversationDirs();
++  if (dirs.length === 0) return [];
++  antigravityCache ??= runtime.makeCache();
++  const effect = runtime.read(dirs, 0, antigravityCache);
++  const runnable = runtime.Effect.provide(runtime.layer)(effect);
++  const result = (await runtime.Effect.runPromise(runnable)) as {
++    readonly files: readonly { readonly records: readonly RawUsageRecord[] }[];
++  };
++  const records: RawUsageRecord[] = [];
++  for (const file of result.files) {
++    for (const record of file.records) {
++      if (record.sessionId === sessionId) records.push(record);
++    }
++  }
++  return dedupeRecords(records);
++}
++
++const SUPPORTED_DRIVERS = new Set(["claudeAgent", "codex", "opencode", "antigravity"]);
++const SAFE_SESSION_ID = /^[A-Za-z0-9._:-]{1,200}$/;
++
++async function readSession(driver: string, sessionId: string): Promise<SessionAnswer> {
++  const pricing = await loadPricing();
++  try {
++    let raw: RawUsageRecord[];
++    switch (driver) {
++      case "claudeAgent":
++        raw = await readClaudeSession(sessionId);
++        break;
++      case "codex":
++        raw = await readCodexSession(sessionId);
++        break;
++      case "opencode":
++        raw = await readOpenCodeSession(sessionId);
++        break;
++      case "antigravity":
++        raw = await readAntigravitySession(sessionId);
++        break;
++      default:
++        throw new Error(`unsupported driver: ${driver}`);
++    }
++    raw.sort((a, b) => a.timestampMs - b.timestampMs);
++    return {
++      driver,
++      sessionId,
++      records: raw.map((record) => toPublicRecord(pricing, record)),
++    };
++  } catch (error) {
++    const message = error instanceof Error ? error.message : String(error);
++    if (process.env.T3CODE_THREAD_USAGE_DEBUG === "1") {
++      console.warn("[thread-usage] read failed:", driver, sessionId, error);
++    }
++    return { driver, sessionId, records: [], error: message };
++  }
++}
++
++export function threadUsageHelperPlugin(): Plugin {
++  return {
++    name: "t3code:thread-usage-helper",
++    apply: "serve",
++    configureServer(server) {
++      server.middlewares.use((req, res, next) => {
++        const url = new URL(req.url ?? "/", "http://localhost");
++        if (url.pathname !== ROUTE) return next();
++        if (req.method !== "GET") {
++          res.writeHead(405, { "Content-Type": "application/json" });
++          res.end(JSON.stringify({ error: "method not allowed" }));
++          return;
++        }
++        const driver = url.searchParams.get("driver") ?? "";
++        const sessionId = url.searchParams.get("sessionId") ?? "";
++        if (!SUPPORTED_DRIVERS.has(driver) || !SAFE_SESSION_ID.test(sessionId)) {
++          res.writeHead(400, { "Content-Type": "application/json" });
++          res.end(JSON.stringify({ error: "invalid driver or sessionId" }));
++          return;
++        }
++        void readSession(driver, sessionId)
++          .then((answer) => {
++            res.writeHead(200, {
++              "Content-Type": "application/json; charset=utf-8",
++              "Cache-Control": "no-store",
++            });
++            res.end(JSON.stringify(answer));
++          })
++          .catch((error: unknown) => {
++            res.writeHead(500, { "Content-Type": "application/json" });
++            res.end(
++              JSON.stringify({
++                driver,
++                sessionId,
++                records: [],
++                error: error instanceof Error ? error.message : String(error),
++              }),
++            );
++          });
++      });
++    },
++  };
++}
