@@ -1,9 +1,9 @@
 diff --git a/apps/web/src/components/chat/ResponseUsageStrip.tsx b/apps/web/src/components/chat/ResponseUsageStrip.tsx
 new file mode 100644
-index 0000000000..20b0c0eeae
+index 0000000000..cc36f2afd2
 --- /dev/null
 +++ b/apps/web/src/components/chat/ResponseUsageStrip.tsx
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,323 @@
 +import { useAtomValue } from "@effect/atom-react";
 +import { formatTokens, formatUsd } from "@t3tools/shared/usageFormat";
 +import type { EnvironmentId, ServerProvider } from "@t3tools/contracts";
@@ -26,7 +26,7 @@ index 0000000000..20b0c0eeae
 +} from "~/lib/threadUsage";
 +import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "~/state/server";
 +import { useThreadProjection } from "~/state/entities";
-+import { getThreadUsageError, useThreadSessionsUsage } from "~/state/threadUsage";
++import { useThreadSessionsUsage } from "~/state/threadUsage";
 +import { weekUsageModelsAtom } from "~/state/usage";
 +import { TimelineRowCtx, type TimelineRow } from "./timelineRowContext";
 +import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -276,13 +276,15 @@ index 0000000000..20b0c0eeae
 +      : projection.providerTurns
 +          .map((turn) => `${turn.id}:${turn.status}:${String(turn.completedAt)}`)
 +          .join("|");
-+  const recordsBySession = useThreadSessionsUsage(plan?.sessions ?? EMPTY_SESSIONS, refreshToken);
++  const { records: recordsBySession, error: helperError } = useThreadSessionsUsage(
++    plan?.sessions ?? EMPTY_SESSIONS,
++    refreshToken,
++  );
 +  const providers =
 +    useAtomValue(
 +      serverEnvironment.providersValueAtom(ctx.threadRef?.environmentId ?? ("" as EnvironmentId)),
 +    ) ?? EMPTY_SERVER_PROVIDERS;
 +  const weekModels = useAtomValue(weekUsageModelsAtom);
-+  const helperError = getThreadUsageError();
 +  const breakdown =
 +    plan === null || projection === null
 +      ? null
@@ -755,10 +757,10 @@ index 0000000000..cbda5ac9cc
 +});
 diff --git a/apps/web/src/lib/threadUsage.ts b/apps/web/src/lib/threadUsage.ts
 new file mode 100644
-index 0000000000..3ee8d9b740
+index 0000000000..bf17a8b8f0
 --- /dev/null
 +++ b/apps/web/src/lib/threadUsage.ts
-@@ -0,0 +1,425 @@
+@@ -0,0 +1,434 @@
 +import type {
 +  OrchestrationV2ProviderTurn,
 +  OrchestrationV2ThreadProjection,
@@ -986,6 +988,15 @@ index 0000000000..3ee8d9b740
 +  }
 +  const windows = new Map<string, TurnUsageWindow>();
 +  const sessions = new Map<string, ThreadUsageSession>();
++  // Every native session counts toward the thread total, even when its turns are not loaded.
++  for (const thread of threads.values()) {
++    const nativeId = thread.nativeThreadRef?.nativeId ?? null;
++    if (nativeId === null || nativeId.length === 0) continue;
++    sessions.set(sessionKey(thread.driver, nativeId), {
++      driver: thread.driver,
++      sessionId: nativeId,
++    });
++  }
 +  for (const [providerThreadId, turns] of byThread) {
 +    const thread = threads.get(providerThreadId);
 +    if (thread === undefined) continue;
@@ -1186,10 +1197,10 @@ index 0000000000..3ee8d9b740
 +}
 diff --git a/apps/web/src/state/threadUsage.ts b/apps/web/src/state/threadUsage.ts
 new file mode 100644
-index 0000000000..42e2160c44
+index 0000000000..1fe83f57fb
 --- /dev/null
 +++ b/apps/web/src/state/threadUsage.ts
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,186 @@
 +import { useEffect, useSyncExternalStore } from "react";
 +
 +import { sessionKey, type ThreadUsageRecord, type ThreadUsageSession } from "~/lib/threadUsage";
@@ -1341,9 +1352,11 @@ index 0000000000..42e2160c44
 +export function useThreadSessionsUsage(
 +  sessions: readonly ThreadUsageSession[],
 +  refreshToken: string,
-+): ThreadSessionUsageMap {
++): { readonly records: ThreadSessionUsageMap; readonly error: string | null } {
 +  const sessionsJson = JSON.stringify(sessions);
-+  useSyncExternalStore(subscribe, getVersion, getVersion);
++  // The cache is module state, so the version must be an input of what is derived from it:
++  // otherwise React Compiler memoizes the first (empty) result for the whole life of the row.
++  const cacheVersion = useSyncExternalStore(subscribe, getVersion, getVersion);
 +
 +  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keeps the external request cache in step with the mounted thread's sessions and refetches after each turn.
 +  useEffect(() => {
@@ -1372,7 +1385,7 @@ index 0000000000..42e2160c44
 +    const entry = cache.get(key);
 +    if (entry !== undefined) records.set(key, entry.records);
 +  }
-+  return records;
++  return { records, error: cacheVersion >= 0 ? getThreadUsageError() : null };
 +}
 diff --git a/apps/web/src/state/usage.ts b/apps/web/src/state/usage.ts
 index 577867118f..f0d4d6372b 100644
@@ -1439,10 +1452,10 @@ index 04c47e1b22..8dcecac6ef 100644
        wholeCjkFontsOnlyPlugin(),
 diff --git a/apps/web/vite/threadUsageHelper.ts b/apps/web/vite/threadUsageHelper.ts
 new file mode 100644
-index 0000000000..cdb5f11da3
+index 0000000000..012cc0af6c
 --- /dev/null
 +++ b/apps/web/vite/threadUsageHelper.ts
-@@ -0,0 +1,769 @@
+@@ -0,0 +1,773 @@
 +// Dev-only helper that reports what each provider model spent inside one native session.
 +// It reuses T3's own transcript/database readers so the numbers match the Usage page.
 +// oxlint-disable effecttsgo/node-builtin-import -- Vite dev middleware reads local provider files outside the Effect runtime.
@@ -2182,8 +2195,12 @@ index 0000000000..cdb5f11da3
 +    res.end(JSON.stringify({ error: "invalid driver or sessionId" }));
 +    return;
 +  }
++  const startedAt = Date.now();
 +  void readSession(driver, sessionId)
 +    .then((answer) => {
++      console.log(
++        `[thread-usage] ${driver} ${sessionId} -> ${answer.records.length} records in ${Date.now() - startedAt}ms${answer.error ? ` (error: ${answer.error})` : ""}`,
++      );
 +      res.writeHead(200, {
 +        "Content-Type": "application/json; charset=utf-8",
 +        "Cache-Control": "no-store",
