@@ -1,9 +1,9 @@
 diff --git a/apps/web/src/components/chat/ResponseUsageStrip.tsx b/apps/web/src/components/chat/ResponseUsageStrip.tsx
 new file mode 100644
-index 0000000000..8685132a94
+index 0000000000..20b0c0eeae
 --- /dev/null
 +++ b/apps/web/src/components/chat/ResponseUsageStrip.tsx
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,321 @@
 +import { useAtomValue } from "@effect/atom-react";
 +import { formatTokens, formatUsd } from "@t3tools/shared/usageFormat";
 +import type { EnvironmentId, ServerProvider } from "@t3tools/contracts";
@@ -26,7 +26,7 @@ index 0000000000..8685132a94
 +} from "~/lib/threadUsage";
 +import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "~/state/server";
 +import { useThreadProjection } from "~/state/entities";
-+import { useThreadSessionsUsage } from "~/state/threadUsage";
++import { getThreadUsageError, useThreadSessionsUsage } from "~/state/threadUsage";
 +import { weekUsageModelsAtom } from "~/state/usage";
 +import { TimelineRowCtx, type TimelineRow } from "./timelineRowContext";
 +import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -282,6 +282,7 @@ index 0000000000..8685132a94
 +      serverEnvironment.providersValueAtom(ctx.threadRef?.environmentId ?? ("" as EnvironmentId)),
 +    ) ?? EMPTY_SERVER_PROVIDERS;
 +  const weekModels = useAtomValue(weekUsageModelsAtom);
++  const helperError = getThreadUsageError();
 +  const breakdown =
 +    plan === null || projection === null
 +      ? null
@@ -316,6 +317,11 @@ index 0000000000..8685132a94
 +      {response !== null ? <Segment label={gt`Respuesta`} summary={response} /> : null}
 +      {threadSummary !== null ? <Segment label={gt`Hilo`} summary={threadSummary} /> : null}
 +      {weekly.length > 0 ? <WeeklySegment shares={weekly} /> : null}
++      {helperError !== null ? (
++        <span className="text-warning-foreground/80">
++          {gt`Sin desglose: helper no disponible`} ({helperError})
++        </span>
++      ) : null}
 +    </SharedTooltipTrigger>
 +  );
 +}
@@ -1180,13 +1186,16 @@ index 0000000000..3ee8d9b740
 +}
 diff --git a/apps/web/src/state/threadUsage.ts b/apps/web/src/state/threadUsage.ts
 new file mode 100644
-index 0000000000..6f1a4da377
+index 0000000000..42e2160c44
 --- /dev/null
 +++ b/apps/web/src/state/threadUsage.ts
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,184 @@
 +import { useEffect, useSyncExternalStore } from "react";
 +
 +import { sessionKey, type ThreadUsageRecord, type ThreadUsageSession } from "~/lib/threadUsage";
++
++// A static custom-frontend build has no dev middleware, so it points at the standalone helper.
++const HELPER_BASE_URL = (import.meta.env.VITE_T3_USAGE_HELPER_URL ?? "").trim().replace(/\/$/, "");
 +
 +const CACHE_TTL_MS = 1_500;
 +const RETRY_DELAY_MS = 3_000;
@@ -1241,25 +1250,45 @@ index 0000000000..6f1a4da377
 +  };
 +}
 +
++let lastError: string | null = null;
++
++/** Why the helper could not be read, for the strip to show instead of silently falling back. */
++export function getThreadUsageError(): string | null {
++  return lastError;
++}
++
++function fail(reason: string): null {
++  if (lastError !== reason) {
++    lastError = reason;
++    emit();
++  }
++  return null;
++}
++
 +async function fetchSessionUsage(
 +  session: ThreadUsageSession,
 +): Promise<readonly ThreadUsageRecord[] | null> {
-+  if (typeof fetch !== "function") return null;
++  if (typeof fetch !== "function") return fail("fetch unavailable");
 +  const query = new URLSearchParams({ driver: session.driver, sessionId: session.sessionId });
 +  try {
-+    const response = await fetch(`/__t3-thread-usage/records?${query.toString()}`, {
-+      headers: { Accept: "application/json" },
-+    });
-+    if (!response.ok) return null;
++    const response = await fetch(
++      `${HELPER_BASE_URL}/__t3-thread-usage/records?${query.toString()}`,
++      { headers: { Accept: "application/json" } },
++    );
++    if (!response.ok) return fail(`HTTP ${response.status}`);
 +    const contentType = response.headers.get("content-type") ?? "";
-+    if (!contentType.includes("application/json")) return null;
++    if (!contentType.includes("application/json")) return fail(`content-type ${contentType}`);
 +    const payload = (await response.json()) as { records?: unknown };
-+    if (!Array.isArray(payload.records)) return null;
++    if (!Array.isArray(payload.records)) return fail("invalid payload");
++    if (lastError !== null) {
++      lastError = null;
++      emit();
++    }
 +    return payload.records
 +      .map(parseRecord)
 +      .filter((record): record is ThreadUsageRecord => record !== null);
-+  } catch {
-+    return null;
++  } catch (error) {
++    return fail(error instanceof Error ? error.message : String(error));
 +  }
 +}
 +
@@ -1376,6 +1405,18 @@ index 577867118f..f0d4d6372b 100644
 +  const statuses = get(usageByWindowAtom(WEEK_USAGE_WINDOW_KEY));
 +  return selectEnvironmentUsage(statuses, null, NO_HIDDEN_PROVIDERS).merged.models;
 +}).pipe(Atom.withLabel("web-usage:week-models"));
+diff --git a/apps/web/src/vite-env.d.ts b/apps/web/src/vite-env.d.ts
+index 869702f2ea..632961e99b 100644
+--- a/apps/web/src/vite-env.d.ts
++++ b/apps/web/src/vite-env.d.ts
+@@ -4,6 +4,7 @@ import type { DesktopBridge, ThreadId } from "@t3tools/contracts";
+ 
+ interface ImportMetaEnv {
+   readonly VITE_HTTP_URL: string;
++  readonly VITE_T3_USAGE_HELPER_URL?: string;
+   readonly VITE_WS_URL: string;
+   readonly VITE_HOSTED_APP_URL: string;
+   readonly VITE_HOSTED_APP_CHANNEL: string;
 diff --git a/apps/web/vite.config.ts b/apps/web/vite.config.ts
 index 04c47e1b22..8dcecac6ef 100644
 --- a/apps/web/vite.config.ts
@@ -1398,14 +1439,16 @@ index 04c47e1b22..8dcecac6ef 100644
        wholeCjkFontsOnlyPlugin(),
 diff --git a/apps/web/vite/threadUsageHelper.ts b/apps/web/vite/threadUsageHelper.ts
 new file mode 100644
-index 0000000000..4898894735
+index 0000000000..cdb5f11da3
 --- /dev/null
 +++ b/apps/web/vite/threadUsageHelper.ts
-@@ -0,0 +1,756 @@
+@@ -0,0 +1,769 @@
 +// Dev-only helper that reports what each provider model spent inside one native session.
 +// It reuses T3's own transcript/database readers so the numbers match the Usage page.
 +// oxlint-disable effecttsgo/node-builtin-import -- Vite dev middleware reads local provider files outside the Effect runtime.
 +import * as NodeFS from "node:fs";
++// oxlint-disable-next-line effecttsgo/node-builtin-import -- Types only.
++import type * as NodeHttp from "node:http";
 +import * as NodeOS from "node:os";
 +import * as NodePath from "node:path";
 +import * as NodeURL from "node:url";
@@ -2115,46 +2158,104 @@ index 0000000000..4898894735
 +  }
 +}
 +
++export const THREAD_USAGE_ROUTE = ROUTE;
++
++type NextFn = () => void;
++
++/** Shared by the Vite dev middleware and the standalone helper server used with a static build. */
++export function handleThreadUsageRequest(
++  req: NodeHttp.IncomingMessage,
++  res: NodeHttp.ServerResponse,
++  next: NextFn,
++): void {
++  const url = new URL(req.url ?? "/", "http://localhost");
++  if (url.pathname !== ROUTE) return next();
++  if (req.method !== "GET") {
++    res.writeHead(405, { "Content-Type": "application/json" });
++    res.end(JSON.stringify({ error: "method not allowed" }));
++    return;
++  }
++  const driver = url.searchParams.get("driver") ?? "";
++  const sessionId = url.searchParams.get("sessionId") ?? "";
++  if (!SUPPORTED_DRIVERS.has(driver) || !SAFE_SESSION_ID.test(sessionId)) {
++    res.writeHead(400, { "Content-Type": "application/json" });
++    res.end(JSON.stringify({ error: "invalid driver or sessionId" }));
++    return;
++  }
++  void readSession(driver, sessionId)
++    .then((answer) => {
++      res.writeHead(200, {
++        "Content-Type": "application/json; charset=utf-8",
++        "Cache-Control": "no-store",
++      });
++      res.end(JSON.stringify(answer));
++    })
++    .catch((error: unknown) => {
++      res.writeHead(500, { "Content-Type": "application/json" });
++      res.end(
++        JSON.stringify({
++          driver,
++          sessionId,
++          records: [],
++          error: error instanceof Error ? error.message : String(error),
++        }),
++      );
++    });
++}
++
 +export function threadUsageHelperPlugin(): Plugin {
 +  return {
 +    name: "t3code:thread-usage-helper",
 +    apply: "serve",
 +    configureServer(server) {
-+      server.middlewares.use((req, res, next) => {
-+        const url = new URL(req.url ?? "/", "http://localhost");
-+        if (url.pathname !== ROUTE) return next();
-+        if (req.method !== "GET") {
-+          res.writeHead(405, { "Content-Type": "application/json" });
-+          res.end(JSON.stringify({ error: "method not allowed" }));
-+          return;
-+        }
-+        const driver = url.searchParams.get("driver") ?? "";
-+        const sessionId = url.searchParams.get("sessionId") ?? "";
-+        if (!SUPPORTED_DRIVERS.has(driver) || !SAFE_SESSION_ID.test(sessionId)) {
-+          res.writeHead(400, { "Content-Type": "application/json" });
-+          res.end(JSON.stringify({ error: "invalid driver or sessionId" }));
-+          return;
-+        }
-+        void readSession(driver, sessionId)
-+          .then((answer) => {
-+            res.writeHead(200, {
-+              "Content-Type": "application/json; charset=utf-8",
-+              "Cache-Control": "no-store",
-+            });
-+            res.end(JSON.stringify(answer));
-+          })
-+          .catch((error: unknown) => {
-+            res.writeHead(500, { "Content-Type": "application/json" });
-+            res.end(
-+              JSON.stringify({
-+                driver,
-+                sessionId,
-+                records: [],
-+                error: error instanceof Error ? error.message : String(error),
-+              }),
-+            );
-+          });
-+      });
++      server.middlewares.use(handleThreadUsageRequest);
 +    },
 +  };
 +}
+diff --git a/apps/web/vite/threadUsageServer.ts b/apps/web/vite/threadUsageServer.ts
+new file mode 100644
+index 0000000000..02ef4a1110
+--- /dev/null
++++ b/apps/web/vite/threadUsageServer.ts
+@@ -0,0 +1,41 @@
++// Standalone usage helper for a static custom-frontend build (View → Use Custom Frontend… → Browse…).
++// Run with the same Node as the dev server: `node apps/web/vite/threadUsageServer.ts`.
++// It only listens on loopback and only answers the desktop app's own origins.
++// oxlint-disable effecttsgo/node-builtin-import -- Standalone dev tool outside the Effect runtime.
++import * as NodeHttp from "node:http";
++
++import { THREAD_USAGE_ROUTE, handleThreadUsageRequest } from "./threadUsageHelper.ts";
++
++const PORT = Number(process.env.T3_USAGE_HELPER_PORT ?? 5744);
++const HOST = "127.0.0.1";
++const ALLOWED_ORIGINS = new Set(["t3code://app", "t3code-dev://app"]);
++
++const server = NodeHttp.createServer((req, res) => {
++  const host = (req.headers.host ?? "").split(":")[0];
++  if (host !== "127.0.0.1" && host !== "localhost") {
++    res.writeHead(403).end();
++    return;
++  }
++  const origin = req.headers.origin;
++  if (typeof origin === "string") {
++    if (!ALLOWED_ORIGINS.has(origin)) {
++      res.writeHead(403).end();
++      return;
++    }
++    res.setHeader("Access-Control-Allow-Origin", origin);
++    res.setHeader("Vary", "Origin");
++  }
++  if (req.method === "OPTIONS") {
++    res.setHeader("Access-Control-Allow-Methods", "GET");
++    res.setHeader("Access-Control-Allow-Headers", "accept");
++    res.writeHead(204).end();
++    return;
++  }
++  handleThreadUsageRequest(req, res, () => {
++    res.writeHead(404).end();
++  });
++});
++
++server.listen(PORT, HOST, () => {
++  console.log(`[thread-usage] helper on http://${HOST}:${PORT}${THREAD_USAGE_ROUTE}`);
++});

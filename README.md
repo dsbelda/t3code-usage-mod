@@ -29,13 +29,24 @@ vp run dev:web                                # keep running; serves http://127.
 Then in T3 Code: **View → Use Custom Frontend…**, paste `http://127.0.0.1:5733`, **Trust and Use**.
 To go back: **View → Restore Bundled Frontend**.
 
+## Option B: static build (no dev server, use "Browse…")
+
+If you prefer not to keep the Vite dev server running, build a static folder and pick it with **View → Use Custom Frontend… → Browse…**. The UI then reads usage from a tiny local helper process (loopback only, only answers the desktop app's own origin).
+
+```sh
+./build.sh /path/to/patched/t3code        # produces ./build
+./start-helper.sh /path/to/patched/t3code # keep running (Node 26); listens on 127.0.0.1:5744
+```
+
+Select the `build` folder in T3 Code. If the helper is not running, the line under each response shows `Sin desglose: helper no disponible (reason)` and falls back to the totals T3 already provides.
+
 ## Updating T3 Code
 
 The UI you load comes from your checkout, so after the app updates, check out the matching tag, run `apply.sh` again (fix the patch if the files moved), and restart the dev server.
 
 ## Limits
 
-- Only works while the dev server is running.
+- Needs either the Vite dev server (option A) or the helper process (option B) running.
 - The weekly figure is an approximation (day-granular 7 day window, priced spend only).
 - Providers whose cost is unpriced show token shares only and no weekly estimate.
 
