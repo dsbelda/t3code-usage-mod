@@ -1,6 +1,6 @@
 diff --git a/apps/web/src/components/chat/ResponseUsageStrip.tsx b/apps/web/src/components/chat/ResponseUsageStrip.tsx
 new file mode 100644
-index 0000000000..e3055c845f
+index 0000000000..a9785cd7cf
 --- /dev/null
 +++ b/apps/web/src/components/chat/ResponseUsageStrip.tsx
 @@ -0,0 +1,374 @@
@@ -134,11 +134,11 @@ index 0000000000..e3055c845f
 +    const providerWeekCostUsd = providerWeek?.costUsd ?? null;
 +    const providerWeekTokens = providerWeek?.totalTokens ?? 0;
 +    const reportedUsedPercent = weeklyUsedPercent(providers, driver);
-+    const quotaKnown = reportedUsedPercent !== null && reportedUsedPercent > 0;
++    const quotaKnown = reportedUsedPercent !== null;
 +    // Without a quota window the share of the week itself is the result (100% scaling).
 +    const usedPercent = quotaKnown ? reportedUsedPercent : 100;
 +    const responsePercent =
-+      driver === breakdown.responseDriver
++      driver === breakdown.responseDriver && breakdown.responseInLastWeek
 +        ? estimateWeeklyPercent({
 +            scopeCostUsd: breakdown.response.costUsd,
 +            scopeTokens: breakdown.response.totalTokens,
@@ -475,10 +475,10 @@ index 83285b43c8..ed8be6b8d7 100644
  }
 diff --git a/apps/web/src/lib/threadUsage.test.ts b/apps/web/src/lib/threadUsage.test.ts
 new file mode 100644
-index 0000000000..1d4d72ce63
+index 0000000000..3d76fe63e4
 --- /dev/null
 +++ b/apps/web/src/lib/threadUsage.test.ts
-@@ -0,0 +1,383 @@
+@@ -0,0 +1,400 @@
 +import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 +import * as DateTime from "effect/DateTime";
 +import type { ModelTotals } from "@t3tools/shared/usageMerge";
@@ -494,6 +494,7 @@ index 0000000000..1d4d72ce63
 +  summarizeRecords,
 +  summarizeServerTurns,
 +  type ThreadUsageRecord,
++  WEEK_MS,
 +  weekTotalsByProvider,
 +} from "./threadUsage";
 +
@@ -698,6 +699,7 @@ index 0000000000..1d4d72ce63
 +    expect(breakdown!.thread.totalTokens).toBe(45 + 1_621 + 12);
 +    expect(breakdown!.threadWeekTokensByDriver.get("claudeAgent")).toBe(1_666);
 +    expect(breakdown!.threadWeekTokensByDriver.get("codex")).toBe(12);
++    expect(breakdown!.responseInLastWeek).toBe(true);
 +    expect(
 +      breakdown!.thread.byModel.map(({ model, percent }) => [model, Math.round(percent)]),
 +    ).toEqual([
@@ -765,6 +767,18 @@ index 0000000000..1d4d72ce63
 +    expect(breakdown!.thread.byModel).toEqual([]);
 +  });
 +
++  it("marks a response older than the rolling week", () => {
++    const plan = planThreadUsage(projectionFixture());
++    const breakdown = breakdownResponseUsage({
++      plan,
++      recordsBySession: new Map(),
++      providerTurnId: "t1",
++      allTurns: projectionFixture().providerTurns,
++      nowMs: 1_000 + WEEK_MS + 1,
++    });
++    expect(breakdown!.responseInLastWeek).toBe(false);
++  });
++
 +  it("returns null without a provider turn", () => {
 +    const plan = planThreadUsage(projectionFixture());
 +    expect(
@@ -801,12 +815,15 @@ index 0000000000..1d4d72ce63
 +    ).toBeCloseTo(30);
 +  });
 +
-+  it("is null without a priced scope, priced tokens or any used quota", () => {
++  it("is null without a priced scope or tokens, and keeps a real zero quota", () => {
 +    expect(
 +      estimateWeeklyPercent({ scopeCostUsd: null, providerWeekCostUsd: 3, usedPercent: 30 }),
 +    ).toBeNull();
++    expect(estimateWeeklyPercent({ scopeCostUsd: 1, providerWeekCostUsd: 3, usedPercent: 0 })).toBe(
++      0,
++    );
 +    expect(
-+      estimateWeeklyPercent({ scopeCostUsd: 1, providerWeekCostUsd: 3, usedPercent: 0 }),
++      estimateWeeklyPercent({ scopeCostUsd: null, providerWeekCostUsd: 3, usedPercent: -1 }),
 +    ).toBeNull();
 +  });
 +
@@ -864,10 +881,10 @@ index 0000000000..1d4d72ce63
 +});
 diff --git a/apps/web/src/lib/threadUsage.ts b/apps/web/src/lib/threadUsage.ts
 new file mode 100644
-index 0000000000..5854c1ca79
+index 0000000000..f338049976
 --- /dev/null
 +++ b/apps/web/src/lib/threadUsage.ts
-@@ -0,0 +1,490 @@
+@@ -0,0 +1,493 @@
 +import type {
 +  OrchestrationV2ProviderTurn,
 +  OrchestrationV2ThreadProjection,
@@ -1144,6 +1161,8 @@ index 0000000000..5854c1ca79
 +  readonly responseCostKnown: boolean;
 +  /** Driver whose session produced the response; its subagents run on the same subscription. */
 +  readonly responseDriver: string;
++  /** False for a response older than the rolling week: its share of this week would be wrong. */
++  readonly responseInLastWeek: boolean;
 +  /** Priced thread spend per driver over the last week; null when any record there is unpriced. */
 +  readonly threadWeekCostByDriver: ReadonlyMap<string, number | null>;
 +  /** Thread tokens per driver over the last week, priced or not. */
@@ -1214,6 +1233,7 @@ index 0000000000..5854c1ca79
 +    thread,
 +    responseCostKnown: response.costKnown,
 +    responseDriver: window.driver,
++    responseInLastWeek: window.fromMs >= weekStartMs,
 +    threadWeekCostByDriver,
 +    threadWeekTokensByDriver,
 +  };
@@ -1248,7 +1268,7 @@ index 0000000000..5854c1ca79
 +    scopeTokens = 0,
 +    providerWeekTokens = 0,
 +  } = input;
-+  if (!(usedPercent > 0)) return null;
++  if (!(usedPercent >= 0) || !Number.isFinite(usedPercent)) return null;
 +  if (
 +    scopeCostUsd !== null &&
 +    scopeCostUsd > 0 &&
@@ -1360,10 +1380,10 @@ index 0000000000..5854c1ca79
 +}
 diff --git a/apps/web/src/state/threadUsage.ts b/apps/web/src/state/threadUsage.ts
 new file mode 100644
-index 0000000000..1fe83f57fb
+index 0000000000..631c723158
 --- /dev/null
 +++ b/apps/web/src/state/threadUsage.ts
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,183 @@
 +import { useEffect, useSyncExternalStore } from "react";
 +
 +import { sessionKey, type ThreadUsageRecord, type ThreadUsageSession } from "~/lib/threadUsage";
@@ -1384,11 +1404,25 @@ index 0000000000..1fe83f57fb
 +
 +const cache = new Map<string, CacheEntry>();
 +const inflight = new Map<string, Promise<readonly ThreadUsageRecord[] | null>>();
-+let version = 0;
++let lastError: string | null = null;
++let snapshot: ThreadUsageSnapshot = { records: new Map(), error: null };
 +const listeners = new Set<() => void>();
 +
-+function emit(): void {
-+  version += 1;
++export interface ThreadUsageSnapshot {
++  /** Loaded sessions only; a session missing here is still loading or unavailable. */
++  readonly records: ReadonlyMap<string, readonly ThreadUsageRecord[]>;
++  /** Why the helper could not be read, for the strip to show instead of silently falling back. */
++  readonly error: string | null;
++}
++
++// React reads snapshots by identity, so every cache change publishes a new immutable object.
++// Recomputing records from `cache` during render would let React Compiler memoize the first map.
++function publish(): void {
++  const records = new Map<string, readonly ThreadUsageRecord[]>();
++  for (const [key, entry] of cache) {
++    if (entry.records !== null) records.set(key, entry.records);
++  }
++  snapshot = { records, error: lastError };
 +  for (const listener of listeners) listener();
 +}
 +
@@ -1399,8 +1433,8 @@ index 0000000000..1fe83f57fb
 +  };
 +}
 +
-+function getVersion(): number {
-+  return version;
++function getSnapshot(): ThreadUsageSnapshot {
++  return snapshot;
 +}
 +
 +function numberValue(value: unknown): number {
@@ -1424,17 +1458,10 @@ index 0000000000..1fe83f57fb
 +  };
 +}
 +
-+let lastError: string | null = null;
-+
-+/** Why the helper could not be read, for the strip to show instead of silently falling back. */
-+export function getThreadUsageError(): string | null {
-+  return lastError;
-+}
-+
 +function fail(reason: string): null {
 +  if (lastError !== reason) {
 +    lastError = reason;
-+    emit();
++    publish();
 +  }
 +  return null;
 +}
@@ -1452,12 +1479,11 @@ index 0000000000..1fe83f57fb
 +    if (!response.ok) return fail(`HTTP ${response.status}`);
 +    const contentType = response.headers.get("content-type") ?? "";
 +    if (!contentType.includes("application/json")) return fail(`content-type ${contentType}`);
-+    const payload = (await response.json()) as { records?: unknown };
-+    if (!Array.isArray(payload.records)) return fail("invalid payload");
-+    if (lastError !== null) {
-+      lastError = null;
-+      emit();
++    const payload = (await response.json()) as { records?: unknown; error?: unknown };
++    if (typeof payload.error === "string" && payload.error.length > 0) {
++      return fail(`helper: ${payload.error}`);
 +    }
++    if (!Array.isArray(payload.records)) return fail("invalid payload");
 +    return payload.records
 +      .map(parseRecord)
 +      .filter((record): record is ThreadUsageRecord => record !== null);
@@ -1486,7 +1512,8 @@ index 0000000000..1fe83f57fb
 +    .then((records) => {
 +      if (records !== null) {
 +        cache.set(key, { fetchedAt: Date.now(), token, records });
-+        emit();
++        lastError = null;
++        publish();
 +      }
 +      return records;
 +    })
@@ -1496,8 +1523,6 @@ index 0000000000..1fe83f57fb
 +  inflight.set(key, request);
 +  return request;
 +}
-+
-+export type ThreadSessionUsageMap = ReadonlyMap<string, readonly ThreadUsageRecord[] | null>;
 +
 +function parseSessions(sessionsJson: string): readonly ThreadUsageSession[] {
 +  try {
@@ -1510,16 +1535,14 @@ index 0000000000..1fe83f57fb
 +
 +/**
 + * Per-model usage for every native provider session in the thread, read from the dev helper.
-+ * A session missing from the map is still loading; a null value means the helper is unavailable.
++ * The snapshot identity changes whenever records arrive, so consumers re-render with fresh data.
 + */
 +export function useThreadSessionsUsage(
 +  sessions: readonly ThreadUsageSession[],
 +  refreshToken: string,
-+): { readonly records: ThreadSessionUsageMap; readonly error: string | null } {
++): ThreadUsageSnapshot {
 +  const sessionsJson = JSON.stringify(sessions);
-+  // The cache is module state, so the version must be an input of what is derived from it:
-+  // otherwise React Compiler memoizes the first (empty) result for the whole life of the row.
-+  const cacheVersion = useSyncExternalStore(subscribe, getVersion, getVersion);
++  const current = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 +
 +  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keeps the external request cache in step with the mounted thread's sessions and refetches after each turn.
 +  useEffect(() => {
@@ -1542,13 +1565,7 @@ index 0000000000..1fe83f57fb
 +    };
 +  }, [sessionsJson, refreshToken]);
 +
-+  const records = new Map<string, readonly ThreadUsageRecord[] | null>();
-+  for (const session of parseSessions(sessionsJson)) {
-+    const key = sessionKey(session.driver, session.sessionId);
-+    const entry = cache.get(key);
-+    if (entry !== undefined) records.set(key, entry.records);
-+  }
-+  return { records, error: cacheVersion >= 0 ? getThreadUsageError() : null };
++  return current;
 +}
 diff --git a/apps/web/src/state/usage.ts b/apps/web/src/state/usage.ts
 index 577867118f..f0d4d6372b 100644
@@ -1615,7 +1632,7 @@ index 04c47e1b22..8dcecac6ef 100644
        wholeCjkFontsOnlyPlugin(),
 diff --git a/apps/web/vite/threadUsageHelper.ts b/apps/web/vite/threadUsageHelper.ts
 new file mode 100644
-index 0000000000..012cc0af6c
+index 0000000000..4e88f388bf
 --- /dev/null
 +++ b/apps/web/vite/threadUsageHelper.ts
 @@ -0,0 +1,773 @@
@@ -2297,7 +2314,7 @@ index 0000000000..012cc0af6c
 +}
 +
 +const SUPPORTED_DRIVERS = new Set(["claudeAgent", "codex", "opencode", "antigravity"]);
-+const SAFE_SESSION_ID = /^[A-Za-z0-9._:-]{1,200}$/;
++const SAFE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/;
 +
 +async function readSession(driver: string, sessionId: string): Promise<SessionAnswer> {
 +  const pricing = await loadPricing();
