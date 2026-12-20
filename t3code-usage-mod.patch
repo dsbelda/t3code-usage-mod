@@ -1,9 +1,9 @@
 diff --git a/apps/web/src/components/chat/ResponseUsageStrip.tsx b/apps/web/src/components/chat/ResponseUsageStrip.tsx
 new file mode 100644
-index 0000000000..cc36f2afd2
+index 0000000000..e3055c845f
 --- /dev/null
 +++ b/apps/web/src/components/chat/ResponseUsageStrip.tsx
-@@ -0,0 +1,323 @@
+@@ -0,0 +1,374 @@
 +import { useAtomValue } from "@effect/atom-react";
 +import { formatTokens, formatUsd } from "@t3tools/shared/usageFormat";
 +import type { EnvironmentId, ServerProvider } from "@t3tools/contracts";
@@ -18,11 +18,12 @@ index 0000000000..cc36f2afd2
 +  formatPercent,
 +  modelLabel,
 +  planThreadUsage,
-+  pricedCostByProvider,
 +  providerLabel,
++  type ProviderWeekTotals,
 +  type ResponseUsageBreakdown,
 +  type ThreadUsageSession,
 +  type UsageScopeSummary,
++  weekTotalsByProvider,
 +} from "~/lib/threadUsage";
 +import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "~/state/server";
 +import { useThreadProjection } from "~/state/entities";
@@ -79,7 +80,9 @@ index 0000000000..cc36f2afd2
 +interface WeeklyShare {
 +  readonly driver: string;
 +  readonly label: string;
-+  readonly usedPercent: number;
++  /** Weekly quota usedPercent reported by the provider; null when it publishes no weekly window. */
++  readonly usedPercent: number | null;
++  readonly quotaKnown: boolean;
 +  readonly responsePercent: number | null;
 +  readonly threadPercent: number | null;
 +}
@@ -101,40 +104,62 @@ index 0000000000..cc36f2afd2
 +  return null;
 +}
 +
-+/** Estimated share of each subscription's weekly allowance used by this response and thread. */
++/**
++ * Estimated share of each subscription's weekly allowance used by this response and thread.
++ * Providers without a weekly quota window, or with unpriced models, fall back to their tokens
++ * so every subscription in the thread still appears.
++ */
 +function weeklyShares(
 +  breakdown: ResponseUsageBreakdown,
 +  providers: readonly ServerProvider[],
-+  weekCostByProvider: ReadonlyMap<string, number>,
++  weekTotals: ReadonlyMap<string, ProviderWeekTotals>,
 +): readonly WeeklyShare[] {
 +  const drivers = new Set<string>([
 +    breakdown.responseDriver,
 +    ...breakdown.threadWeekCostByDriver.keys(),
++    ...breakdown.threadWeekTokensByDriver.keys(),
 +  ]);
 +  const shares: WeeklyShare[] = [];
 +  for (const driver of drivers) {
-+    const usedPercent = weeklyUsedPercent(providers, driver);
 +    const kind = DRIVER_USAGE_PROVIDER[driver];
-+    if (usedPercent === null || kind === undefined) continue;
-+    const providerWeekCostUsd = weekCostByProvider.get(kind) ?? null;
++    if (kind === undefined) continue;
++    const providerWeek = weekTotals.get(kind);
++    if (
++      providerWeek === undefined &&
++      driver !== breakdown.responseDriver &&
++      !breakdown.threadWeekCostByDriver.has(driver)
++    ) {
++      continue;
++    }
++    const providerWeekCostUsd = providerWeek?.costUsd ?? null;
++    const providerWeekTokens = providerWeek?.totalTokens ?? 0;
++    const reportedUsedPercent = weeklyUsedPercent(providers, driver);
++    const quotaKnown = reportedUsedPercent !== null && reportedUsedPercent > 0;
++    // Without a quota window the share of the week itself is the result (100% scaling).
++    const usedPercent = quotaKnown ? reportedUsedPercent : 100;
 +    const responsePercent =
 +      driver === breakdown.responseDriver
 +        ? estimateWeeklyPercent({
 +            scopeCostUsd: breakdown.response.costUsd,
++            scopeTokens: breakdown.response.totalTokens,
 +            providerWeekCostUsd,
++            providerWeekTokens,
 +            usedPercent,
 +          })
 +        : null;
 +    const threadPercent = estimateWeeklyPercent({
 +      scopeCostUsd: breakdown.threadWeekCostByDriver.get(driver) ?? null,
++      scopeTokens: breakdown.threadWeekTokensByDriver.get(driver) ?? 0,
 +      providerWeekCostUsd,
++      providerWeekTokens,
 +      usedPercent,
 +    });
 +    if (responsePercent === null && threadPercent === null) continue;
 +    shares.push({
 +      driver,
 +      label: providerLabel(kind),
-+      usedPercent,
++      usedPercent: quotaKnown ? reportedUsedPercent : null,
++      quotaKnown,
 +      responsePercent,
 +      threadPercent,
 +    });
@@ -144,13 +169,16 @@ index 0000000000..cc36f2afd2
 +
 +function WeeklyDetail({ shares }: { shares: readonly WeeklyShare[] }) {
 +  const gt = useGT();
++  const hasMissingQuota = shares.some((share) => !share.quotaKnown);
 +  return (
 +    <div className="flex flex-col gap-1">
 +      <span className="font-medium text-foreground">{gt`Cuota semanal (aprox.)`}</span>
 +      {shares.map((share) => (
 +        <div key={share.driver} className="flex items-baseline justify-between gap-4 tabular-nums">
 +          <span className="text-foreground/80">
-+            {share.label} · {gt`usado`} {Math.round(share.usedPercent)}%
++            {share.usedPercent !== null
++              ? `${share.label} · ${gt`usado`} ${Math.round(share.usedPercent)}%`
++              : `${share.label} · ${gt`sin cuota`}*`}
 +          </span>
 +          <span className="text-muted-foreground">
 +            {share.responsePercent !== null
@@ -163,6 +191,11 @@ index 0000000000..cc36f2afd2
 +          </span>
 +        </div>
 +      ))}
++      {hasMissingQuota ? (
++        <span className="text-muted-foreground">
++          {gt`* sin cuota semanal del proveedor: % de su consumo de los últimos 7 días`}
++        </span>
++      ) : null}
 +    </div>
 +  );
 +}
@@ -236,24 +269,40 @@ index 0000000000..cc36f2afd2
 +  );
 +}
 +
-+function WeeklySegment({ shares }: { shares: readonly WeeklyShare[] }) {
++function WeeklySegment({
++  shares,
++  responseDriver,
++}: {
++  shares: readonly WeeklyShare[];
++  responseDriver: string;
++}) {
 +  const gt = useGT();
 +  return (
 +    <span className="min-w-0">
 +      <span className="text-muted-foreground/70">{gt`Semana`}: </span>
-+      {shares.map((share, index) => (
-+        <span key={share.driver} className="font-medium text-foreground/75">
-+          {index > 0 ? " · " : null}
-+          {share.label}{" "}
-+          {share.responsePercent !== null ? formatWeeklyPercent(share.responsePercent) : "–"}
-+          {share.threadPercent !== null ? (
-+            <span className="text-muted-foreground/60">
-+              {" "}
-+              ({gt`hilo`} {formatWeeklyPercent(share.threadPercent)})
-+            </span>
-+          ) : null}
-+        </span>
-+      ))}
++      {shares.map((share, index) => {
++        const isResponseDriver = share.driver === responseDriver;
++        return (
++          <span key={share.driver} className="font-medium text-foreground/75">
++            {index > 0 ? " · " : null}
++            {share.label}
++            {isResponseDriver ? (
++              <>
++                {" "}
++                {share.responsePercent !== null ? formatWeeklyPercent(share.responsePercent) : "–"}
++              </>
++            ) : null}
++            {share.threadPercent !== null ? (
++              <span className="text-muted-foreground/60">
++                {isResponseDriver ? " (" : " "}
++                {isResponseDriver ? gt`hilo` : null} {formatWeeklyPercent(share.threadPercent)}
++                {isResponseDriver ? ")" : null}
++              </span>
++            ) : null}
++            {share.quotaKnown ? null : "*"}
++          </span>
++        );
++      })}
 +    </span>
 +  );
 +}
@@ -299,7 +348,7 @@ index 0000000000..cc36f2afd2
 +  const threadSummary = breakdown !== null && hasUsage(breakdown.thread) ? breakdown.thread : null;
 +  if (response === null && threadSummary === null) return null;
 +  const weekly =
-+    breakdown === null ? [] : weeklyShares(breakdown, providers, pricedCostByProvider(weekModels));
++    breakdown === null ? [] : weeklyShares(breakdown, providers, weekTotalsByProvider(weekModels));
 +
 +  return (
 +    <SharedTooltipTrigger
@@ -318,7 +367,9 @@ index 0000000000..cc36f2afd2
 +    >
 +      {response !== null ? <Segment label={gt`Respuesta`} summary={response} /> : null}
 +      {threadSummary !== null ? <Segment label={gt`Hilo`} summary={threadSummary} /> : null}
-+      {weekly.length > 0 ? <WeeklySegment shares={weekly} /> : null}
++      {weekly.length > 0 && breakdown !== null ? (
++        <WeeklySegment shares={weekly} responseDriver={breakdown.responseDriver} />
++      ) : null}
 +      {helperError !== null ? (
 +        <span className="text-warning-foreground/80">
 +          {gt`Sin desglose: helper no disponible`} ({helperError})
@@ -424,10 +475,10 @@ index 83285b43c8..ed8be6b8d7 100644
  }
 diff --git a/apps/web/src/lib/threadUsage.test.ts b/apps/web/src/lib/threadUsage.test.ts
 new file mode 100644
-index 0000000000..cbda5ac9cc
+index 0000000000..bbafe24acc
 --- /dev/null
 +++ b/apps/web/src/lib/threadUsage.test.ts
-@@ -0,0 +1,327 @@
+@@ -0,0 +1,351 @@
 +import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 +import * as DateTime from "effect/DateTime";
 +import type { ModelTotals } from "@t3tools/shared/usageMerge";
@@ -439,11 +490,11 @@ index 0000000000..cbda5ac9cc
 +  estimateWeeklyPercent,
 +  formatPercent,
 +  planThreadUsage,
-+  pricedCostByProvider,
 +  sessionKey,
 +  summarizeRecords,
 +  summarizeServerTurns,
 +  type ThreadUsageRecord,
++  weekTotalsByProvider,
 +} from "./threadUsage";
 +
 +const record = (
@@ -637,6 +688,7 @@ index 0000000000..cbda5ac9cc
 +      recordsBySession: records,
 +      providerTurnId: "t2",
 +      allTurns: projectionFixture().providerTurns,
++      nowMs: 10_000,
 +    });
 +    expect(breakdown).not.toBeNull();
 +    expect(breakdown!.response.byModel.map(({ model, percent }) => [model, percent])).toEqual([
@@ -644,6 +696,8 @@ index 0000000000..cbda5ac9cc
 +    ]);
 +    expect(breakdown!.response.totalTokens).toBe(45);
 +    expect(breakdown!.thread.totalTokens).toBe(45 + 1_621 + 12);
++    expect(breakdown!.threadWeekTokensByDriver.get("claudeAgent")).toBe(1_666);
++    expect(breakdown!.threadWeekTokensByDriver.get("codex")).toBe(12);
 +    expect(
 +      breakdown!.thread.byModel.map(({ model, percent }) => [model, Math.round(percent)]),
 +    ).toEqual([
@@ -715,7 +769,7 @@ index 0000000000..cbda5ac9cc
 +    ).toBeCloseTo(30);
 +  });
 +
-+  it("is null without a priced scope or any used quota", () => {
++  it("is null without a priced scope, priced tokens or any used quota", () => {
 +    expect(
 +      estimateWeeklyPercent({ scopeCostUsd: null, providerWeekCostUsd: 3, usedPercent: 30 }),
 +    ).toBeNull();
@@ -724,14 +778,35 @@ index 0000000000..cbda5ac9cc
 +    ).toBeNull();
 +  });
 +
-+  it("sums only priced spend per provider", () => {
-+    const totals = pricedCostByProvider([
++  it("falls back to tokens when the provider or the scope has no price", () => {
++    expect(
++      estimateWeeklyPercent({
++        scopeCostUsd: null,
++        providerWeekCostUsd: null,
++        scopeTokens: 25,
++        providerWeekTokens: 100,
++        usedPercent: 40,
++      }),
++    ).toBeCloseTo(10);
++    expect(
++      estimateWeeklyPercent({
++        scopeCostUsd: 2,
++        providerWeekCostUsd: 10,
++        scopeTokens: 100,
++        providerWeekTokens: 100,
++        usedPercent: 40,
++      }),
++    ).toBeCloseTo(8);
++  });
++
++  it("keeps priced spend and tokens per provider, withholding partially priced cost", () => {
++    const totals = weekTotalsByProvider([
 +      model("a", "claude", 3),
 +      model("b", "claude", 1),
 +      model("c", "opencode", 0),
 +    ]);
-+    expect(totals.get("claude")).toBe(4);
-+    expect(totals.has("opencode")).toBe(false);
++    expect(totals.get("claude")).toEqual({ costUsd: 4, totalTokens: 20 });
++    expect(totals.get("opencode")).toEqual({ costUsd: null, totalTokens: 10 });
 +  });
 +});
 +
@@ -757,10 +832,10 @@ index 0000000000..cbda5ac9cc
 +});
 diff --git a/apps/web/src/lib/threadUsage.ts b/apps/web/src/lib/threadUsage.ts
 new file mode 100644
-index 0000000000..bf17a8b8f0
+index 0000000000..baf0871af7
 --- /dev/null
 +++ b/apps/web/src/lib/threadUsage.ts
-@@ -0,0 +1,434 @@
+@@ -0,0 +1,496 @@
 +import type {
 +  OrchestrationV2ProviderTurn,
 +  OrchestrationV2ThreadProjection,
@@ -1039,6 +1114,8 @@ index 0000000000..bf17a8b8f0
 +  readonly responseDriver: string;
 +  /** Priced thread spend per driver over the last week; null when any record there is unpriced. */
 +  readonly threadWeekCostByDriver: ReadonlyMap<string, number | null>;
++  /** Thread tokens per driver over the last week, priced or not. */
++  readonly threadWeekTokensByDriver: ReadonlyMap<string, number>;
 +}
 +
 +function filterWindow(
@@ -1089,6 +1166,7 @@ index 0000000000..bf17a8b8f0
 +    thread = summarizeServerTurns(allTurns);
 +  }
 +  const threadWeekCostByDriver = new Map<string, number | null>();
++  const threadWeekTokensByDriver = new Map<string, number>();
 +  for (const session of plan.sessions) {
 +    const records = recordsBySession.get(sessionKey(session.driver, session.sessionId));
 +    if (records == null) continue;
@@ -1100,6 +1178,10 @@ index 0000000000..bf17a8b8f0
 +      session.driver,
 +      prior === null || cost === null ? null : (prior ?? 0) + cost,
 +    );
++    threadWeekTokensByDriver.set(
++      session.driver,
++      (threadWeekTokensByDriver.get(session.driver) ?? 0) + recordsTokens(week),
++    );
 +  }
 +  return {
 +    response,
@@ -1107,6 +1189,7 @@ index 0000000000..bf17a8b8f0
 +    responseCostKnown: response.costKnown,
 +    responseDriver: window.driver,
 +    threadWeekCostByDriver,
++    threadWeekTokensByDriver,
 +  };
 +}
 +
@@ -1129,23 +1212,64 @@ index 0000000000..bf17a8b8f0
 +  readonly scopeCostUsd: number | null;
 +  readonly providerWeekCostUsd: number | null;
 +  readonly usedPercent: number;
++  readonly scopeTokens?: number;
++  readonly providerWeekTokens?: number;
 +}): number | null {
-+  const { scopeCostUsd, providerWeekCostUsd, usedPercent } = input;
-+  if (scopeCostUsd === null || !(scopeCostUsd > 0) || !(usedPercent > 0)) return null;
-+  const total = Math.max(providerWeekCostUsd ?? 0, scopeCostUsd);
-+  return (usedPercent * scopeCostUsd) / total;
++  const {
++    scopeCostUsd,
++    providerWeekCostUsd,
++    usedPercent,
++    scopeTokens = 0,
++    providerWeekTokens = 0,
++  } = input;
++  if (!(usedPercent > 0)) return null;
++  if (
++    scopeCostUsd !== null &&
++    scopeCostUsd > 0 &&
++    providerWeekCostUsd !== null &&
++    providerWeekCostUsd > 0
++  ) {
++    return (usedPercent * scopeCostUsd) / Math.max(providerWeekCostUsd, scopeCostUsd);
++  }
++  if (scopeTokens > 0 && providerWeekTokens > 0) {
++    return (usedPercent * scopeTokens) / Math.max(providerWeekTokens, scopeTokens);
++  }
++  return null;
 +}
 +
-+/** Priced spend per provider kind over the usage window, ignoring models without a known price. */
-+export function pricedCostByProvider(
++export interface ProviderWeekTotals {
++  /** Null when any model of the provider is unpriced; pricing only some models would understate it. */
++  readonly costUsd: number | null;
++  readonly totalTokens: number;
++}
++
++/** Weekly spend and tokens per provider kind, keeping priced cost only for fully priced providers. */
++export function weekTotalsByProvider(
 +  models: readonly ModelTotals[],
-+): ReadonlyMap<UsageProviderKind, number> {
-+  const totals = new Map<UsageProviderKind, number>();
++): ReadonlyMap<UsageProviderKind, ProviderWeekTotals> {
++  const totals = new Map<
++    UsageProviderKind,
++    { costUsd: number; totalTokens: number; priced: boolean }
++  >();
 +  for (const model of models) {
-+    if (isModelCostUnknown(model) || !(model.costUsd > 0)) continue;
-+    totals.set(model.provider, (totals.get(model.provider) ?? 0) + model.costUsd);
++    if (model.totalTokens <= 0 && model.costUsd <= 0) continue;
++    const prior = totals.get(model.provider) ?? { costUsd: 0, totalTokens: 0, priced: true };
++    const priced =
++      !isModelCostUnknown(model) && (model.unpricedRecords ?? 0) === 0 && model.costUsd > 0;
++    totals.set(model.provider, {
++      costUsd: prior.costUsd + (priced ? model.costUsd : 0),
++      totalTokens: prior.totalTokens + model.totalTokens,
++      priced: prior.priced && priced,
++    });
 +  }
-+  return totals;
++  const result = new Map<UsageProviderKind, ProviderWeekTotals>();
++  for (const [provider, total] of totals) {
++    result.set(provider, {
++      costUsd: total.priced ? total.costUsd : null,
++      totalTokens: total.totalTokens,
++    });
++  }
++  return result;
 +}
 +
 +/** Cost of the records, or null when any record is unpriced. */
@@ -1155,6 +1279,19 @@ index 0000000000..bf17a8b8f0
 +  for (const record of records) {
 +    if (record.costUsd === null) return null;
 +    total += record.costUsd;
++  }
++  return total;
++}
++
++/** All tokens the records moved, cache included, whatever their price. */
++export function recordsTokens(records: readonly ThreadUsageRecord[]): number {
++  let total = 0;
++  for (const record of records) {
++    total +=
++      record.uncachedInputTokens +
++      record.cachedInputTokens +
++      record.cacheCreationTokens +
++      record.outputTokens;
 +  }
 +  return total;
 +}
