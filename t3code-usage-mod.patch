@@ -475,10 +475,10 @@ index 83285b43c8..ed8be6b8d7 100644
  }
 diff --git a/apps/web/src/lib/threadUsage.test.ts b/apps/web/src/lib/threadUsage.test.ts
 new file mode 100644
-index 0000000000..bbafe24acc
+index 0000000000..1d4d72ce63
 --- /dev/null
 +++ b/apps/web/src/lib/threadUsage.test.ts
-@@ -0,0 +1,351 @@
+@@ -0,0 +1,383 @@
 +import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 +import * as DateTime from "effect/DateTime";
 +import type { ModelTotals } from "@t3tools/shared/usageMerge";
@@ -733,6 +733,38 @@ index 0000000000..bbafe24acc
 +    expect(breakdown!.thread.totalTokens).toBe(180 + 45 + 12);
 +  });
 +
++  it("keeps per-model thread shares while other helper sessions are still loading", () => {
++    const plan = planThreadUsage(projectionFixture());
++    const breakdown = breakdownResponseUsage({
++      plan,
++      recordsBySession: new Map([
++        [
++          sessionKey("claudeAgent", "session-1"),
++          [record(1_500, "claude-opus-5-5", { input: 100, output: 10, costUsd: 3 })],
++        ],
++      ]),
++      providerTurnId: "t2",
++      allTurns: projectionFixture().providerTurns,
++    });
++    expect(breakdown!.thread.byModel.map(({ model }) => model)).toEqual(["claude-opus-5-5"]);
++    expect(breakdown!.thread.totalTokens).toBe(110);
++  });
++
++  it("falls back to server totals when the helper has no loaded session", () => {
++    const plan = planThreadUsage(projectionFixture());
++    const breakdown = breakdownResponseUsage({
++      plan,
++      recordsBySession: new Map([
++        [sessionKey("claudeAgent", "session-1"), null],
++        [sessionKey("codex", "session-2"), null],
++      ]),
++      providerTurnId: "t1",
++      allTurns: projectionFixture().providerTurns,
++    });
++    expect(breakdown!.thread.totalTokens).toBe(180 + 45 + 12);
++    expect(breakdown!.thread.byModel).toEqual([]);
++  });
++
 +  it("returns null without a provider turn", () => {
 +    const plan = planThreadUsage(projectionFixture());
 +    expect(
@@ -832,10 +864,10 @@ index 0000000000..bbafe24acc
 +});
 diff --git a/apps/web/src/lib/threadUsage.ts b/apps/web/src/lib/threadUsage.ts
 new file mode 100644
-index 0000000000..baf0871af7
+index 0000000000..5854c1ca79
 --- /dev/null
 +++ b/apps/web/src/lib/threadUsage.ts
-@@ -0,0 +1,496 @@
+@@ -0,0 +1,490 @@
 +import type {
 +  OrchestrationV2ProviderTurn,
 +  OrchestrationV2ThreadProjection,
@@ -1138,10 +1170,6 @@ index 0000000000..baf0871af7
 +  const window = providerTurnId === null ? undefined : plan.windows.get(providerTurnId);
 +  const targetTurn = window?.turn;
 +  if (window === undefined || targetTurn === undefined) return null;
-+  const helperReady = plan.sessions.every(
-+    (session) => recordsBySession.get(sessionKey(session.driver, session.sessionId)) != null,
-+  );
-+
 +  let response: UsageScopeSummary;
 +  const responseRecords = recordsBySession.get(sessionKey(window.driver, window.sessionId));
 +  if (responseRecords != null) {
@@ -1154,17 +1182,15 @@ index 0000000000..baf0871af7
 +    response = summarizeServerTurns([targetTurn]);
 +  }
 +
-+  let thread: UsageScopeSummary;
-+  if (helperReady) {
-+    const all: ThreadUsageRecord[] = [];
-+    for (const session of plan.sessions) {
-+      const records = recordsBySession.get(sessionKey(session.driver, session.sessionId));
-+      if (records != null) all.push(...records);
-+    }
-+    thread = summarizeRecords(all);
-+  } else {
-+    thread = summarizeServerTurns(allTurns);
++  // Use whatever helper sessions are loaded instead of waiting for all of them: one slow or
++  // unavailable provider must not hide every per-model share behind the server's totals.
++  const helperRecords: ThreadUsageRecord[] = [];
++  for (const session of plan.sessions) {
++    const records = recordsBySession.get(sessionKey(session.driver, session.sessionId));
++    if (records != null) helperRecords.push(...records);
 +  }
++  const thread: UsageScopeSummary =
++    helperRecords.length > 0 ? summarizeRecords(helperRecords) : summarizeServerTurns(allTurns);
 +  const threadWeekCostByDriver = new Map<string, number | null>();
 +  const threadWeekTokensByDriver = new Map<string, number>();
 +  for (const session of plan.sessions) {
