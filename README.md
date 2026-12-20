@@ -29,6 +29,15 @@ vp run dev:web                                # keep running; serves http://127.
 Then in T3 Code: **View → Use Custom Frontend…**, paste `http://127.0.0.1:5733`, **Trust and Use**.
 To go back: **View → Restore Bundled Frontend**.
 
+## Launching it again (after a reboot)
+
+T3 Code remembers the custom frontend choice, but the dev server does not start by itself. After turning the computer on, start the dev server again and keep its window open:
+
+- **Finder:** double-click `start-dev.command` in this folder (`~/Developer/t3code-usage-mod`). It uses Node 24+ from Vite+ even if your shell's default `node` is older, and defaults to the checkout at `~/Developer/t3code`.
+- **Terminal:** `~/Developer/t3code-usage-mod/start-dev.command` (or `./start-dev.command /path/to/t3code` for another checkout).
+
+Wait for `Local: http://127.0.0.1:5733/`, then open T3 Code. If T3 Code was already open before the server started and shows the recovery page, press ⌘R (or choose **View → Use Custom Frontend…** with the same URL). Closing the terminal window stops the mod; T3 Code falls back to its bundled frontend on the next reload or with **View → Restore Bundled Frontend**.
+
 ## Option B: static build (no dev server, use "Browse…")
 
 If you prefer not to keep the Vite dev server running, build a static folder and pick it with **View → Use Custom Frontend… → Browse…**. The UI then reads usage from a tiny local helper process (loopback only, only answers the desktop app's own origin).
@@ -47,8 +56,8 @@ The UI you load comes from your checkout, so after the app updates, check out th
 ## Limits
 
 - Needs either the Vite dev server (option A) or the helper process (option B) running.
-- The weekly figure is an approximation (day-granular 7 day window, priced spend only).
-- Providers whose cost is unpriced show token shares only and no weekly estimate.
+- The weekly figure is an approximation: the provider's used weekly percent split by the scope's share of that provider's week. It is weighed by priced spend when the provider is fully priced, and by tokens otherwise (unpriced models, or providers that publish no weekly quota window).
+- Nothing starts automatically at login yet; run `start-dev.command` after a reboot.
 
 ## Resumen (ES)
 
